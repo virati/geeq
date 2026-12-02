@@ -286,6 +286,88 @@ fn is_video_file(path: &Path) -> bool {
     has_extension(path, VIDEO_EXTENSIONS)
 }
 
+/// Formats a browser can decode, so snaplite can open them.
+const SNAPLITE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"];
+
+fn is_snaplite_file(path: &Path) -> bool {
+    has_extension(path, SNAPLITE_EXTENSIONS)
+}
+
+/// snaplite's `index.html`: `$GEEQ_SNAPLITE` if set, else the usual
+/// checkout under ~/xcloud or ~/mob.
+fn snaplite_page() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("GEEQ_SNAPLITE") {
+        return Some(PathBuf::from(p));
+    }
+    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    ["xcloud", "mob"]
+        .iter()
+        .map(|d| home.join(d).join("projects/tools/snaplite/index.html"))
+        .find(|p| p.is_file())
+}
+
+/// A `file://` URL for an absolute path, percent-encoding anything that
+/// isn't safe in a URL.
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Opens `path` in snaplite (in Firefox). A `file://` page can't fetch a
+/// local file, so this writes a script holding the image as a data URL to
+/// the temp dir and opens `index.html?open=<that script>`. Returns the
+/// error to show, if any.
+fn open_in_snaplite(path: &Path) -> Result<(), String> {
+    let page = snaplite_page().ok_or("snaplite not found (set GEEQ_SNAPLITE to its index.html)")?;
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        other => format!("image/{other}"),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = std::env::temp_dir().join("geeq-snaplite");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let script = dir.join(format!("open-{stamp}.js"));
+    let body = format!(
+        "window.snapliteOpen = {{name: {}, data: \"data:{mime};base64,{}\"}};\n",
+        serde_json::to_string(&name).unwrap_or_else(|_| "\"image\"".into()),
+        base64(&bytes)
+    );
+    fs::write(&script, body).map_err(|e| format!("{}: {e}", script.display()))?;
+    let url = format!("{}?open={}", file_url(&page), file_url(&script));
+    let mut child = std::process::Command::new("firefox")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("firefox: {e}"))?;
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// How videos show up outside video mode: left out of the list, listed
 /// but only decoded on request, or listed with their frame previews loaded.
 #[derive(Clone, Copy, PartialEq)]
@@ -3528,6 +3610,7 @@ enum RadialAction {
     FullUi,
     Player,
     Reader,
+    Snaplite,
 }
 
 /// Distance from the menu's center to each slot, and each slot's radius.
@@ -3589,6 +3672,9 @@ impl GeeqApp {
         }
         if self.selected_file.as_deref().is_some_and(is_pdf_file) {
             items.push((RadialAction::Reader, "📄\nReader".to_string(), false, "Open this PDF in your PDF reader"));
+        }
+        if self.selected_file.as_deref().is_some_and(is_snaplite_file) {
+            items.push((RadialAction::Snaplite, "🎨\nSnaplite".to_string(), false, "Edit this picture in snaplite (Firefox)"));
         }
         if let Some(anim) = self.loaded.as_ref().and_then(|l| l.anim.as_ref()) {
             let label = if anim.paused { "▶\nPlay" } else { "⏸\nPause" };
@@ -3670,6 +3756,13 @@ impl GeeqApp {
             }
             RadialAction::Player => self.open_with("smplayer", self.video.as_ref().map(|v| v.path.clone())),
             RadialAction::Reader => self.open_with("xdg-open", self.selected_file.clone()),
+            RadialAction::Snaplite => {
+                if let Some(path) = self.selected_file.clone() {
+                    if let Err(e) = open_in_snaplite(&path) {
+                        self.error = Some(e);
+                    }
+                }
+            }
             RadialAction::Pause => {
                 if let Some(anim) = self.loaded.as_mut().and_then(|l| l.anim.as_mut()) {
                     anim.paused = !anim.paused;
@@ -4614,3 +4707,20 @@ mod gif_tests {
     }
 }
 
+
+#[cfg(test)]
+mod snaplite_tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        for (raw, enc) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(raw.as_bytes()), enc);
+        }
+    }
+
+    #[test]
+    fn file_url_escapes() {
+        assert_eq!(file_url(Path::new("/a b/c#1.js")), "file:///a%20b/c%231.js");
+    }
+}

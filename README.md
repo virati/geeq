@@ -47,6 +47,8 @@ kgallery slideshow: `S` toggles it. Each page plays every video N times (`[` / `
 
 To play the shown video, pick Player in the radial menu or the 🎞 smplayer button above the frame sheet (needs `smplayer` on `PATH`).
 
+To edit the selected picture in snaplite, pick 🎨 Snaplite in the radial menu (JPEG, PNG, WebP, GIF, BMP and AVIF; not raw files). It opens in Firefox. geeq looks for snaplite at `~/xcloud/projects/tools/snaplite/index.html`, then `~/mob/projects/tools/snaplite/index.html`; set `GEEQ_SNAPLITE` to its `index.html` to use another copy. The picture is handed over as a script in `$TMPDIR/geeq-snaplite/` (a `file://` page can't read local files directly); those files are cleared with the temp dir.
+
 ## Features
 
 - **Folder navigator + file list** on the left, open at start in `geeq` and `pgeeq`, toggled with Files in the radial menu (`.`/`..` entries, hidden-file toggle, recently-active directories weighted by usage)
