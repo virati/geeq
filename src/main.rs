@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+mod dragout;
 mod kgallery;
 mod looks;
 mod rawpull;
@@ -635,6 +636,18 @@ const WHEEL_STEP: f32 = 10.0;
 const DISPLAY_MAX_SIDE: u32 = 8192;
 
 struct GeeqApp {
+    /// Drags files out to other apps (Wayland only; `None` elsewhere).
+    drag_out: Option<dragout::DragOut>,
+    /// The picture pane's rect on the last frame it was drawn, so a press
+    /// on the picture can start a drag of the file it shows.
+    picture_rect: Option<egui::Rect>,
+    /// The file a press on the picture would drag out, until it lets go.
+    picture_press: Option<PathBuf>,
+    /// This press already handed its drag to another app.
+    drag_out_started: bool,
+    /// Tell egui the button went up: once another app has the drag, the
+    /// real release never reaches geeq.
+    release_after_drag_out: bool,
     /// kgallery: the folder's videos in a looping NxN grid (`K`, or `--kgallery`).
     kgallery: Option<kgallery::KGallery>,
     /// Open kgallery on the first frame (`--kgallery`).
@@ -830,6 +843,11 @@ impl GeeqApp {
         let (video_tx, video_rx) = mpsc::channel();
 
         let mut app = Self {
+            drag_out: None,
+            picture_rect: None,
+            picture_press: None,
+            drag_out_started: false,
+            release_after_drag_out: false,
             kgallery: None,
             kgallery_at_start,
             current_dir: start_dir.clone(),
@@ -2834,6 +2852,18 @@ fn read_exif(path: &Path) -> ExifInfo {
 }
 
 impl eframe::App for GeeqApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if std::mem::take(&mut self.release_after_drag_out) {
+            raw_input.events.push(egui::Event::PointerGone);
+            raw_input.events.push(egui::Event::PointerButton {
+                pos: egui::Pos2::new(-1.0, -1.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: raw_input.modifiers,
+            });
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.kgallery_at_start {
             self.kgallery_at_start = false;
@@ -2907,6 +2937,8 @@ impl eframe::App for GeeqApp {
             self.run_slideshow(ctx);
             return;
         }
+
+        self.drag_out(ctx);
 
         // While a file is being dragged, its name follows the pointer.
         if let Some(dragged) = egui::DragAndDrop::payload::<DraggedFile>(ctx) {
@@ -3688,6 +3720,47 @@ impl GeeqApp {
         false
     }
 
+    /// Hands a file drag to other apps once the pointer leaves the window
+    /// with the left button still held: a file from the list or grid (the
+    /// one being dragged onto folders), or the picture's file when the
+    /// press began on the picture. Inside the window nothing changes.
+    fn drag_out(&mut self, ctx: &egui::Context) {
+        // Set again below, only if the picture is drawn this frame.
+        let picture_rect = self.picture_rect.take();
+        if self.drag_out.is_none() {
+            return;
+        }
+        let (pressed, down, origin, pos) = ctx.input(|i| {
+            (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos())
+        });
+        if pressed {
+            self.drag_out_started = false;
+            self.picture_press = match (origin, picture_rect) {
+                (Some(o), Some(r)) if r.contains(o) && self.radial.is_none() => self.loaded.as_ref().map(|l| l.path.clone()),
+                _ => None,
+            };
+        }
+        if !down {
+            self.picture_press = None;
+            return;
+        }
+        let Some(pos) = pos else { return };
+        if self.drag_out_started || ctx.screen_rect().contains(pos) {
+            return;
+        }
+        let path = egui::DragAndDrop::payload::<DraggedFile>(ctx)
+            .map(|d| d.0.clone())
+            .or_else(|| self.picture_press.clone());
+        let (Some(path), Some(dnd)) = (path, &self.drag_out) else { return };
+        if dnd.start(&path) {
+            self.drag_out_started = true;
+            self.picture_press = None;
+            egui::DragAndDrop::clear_payload(ctx);
+            self.release_after_drag_out = true;
+            ctx.request_repaint();
+        }
+    }
+
     /// Whether a drag may pan the picture pane. egui pans on a drag with
     /// any button, but the right button belongs to the radial menu (and
     /// to clipping grid cells): no panning while it is down, on the frame
@@ -3975,6 +4048,7 @@ impl GeeqApp {
 
             // Whatever space is left is the image viewer.
             let image_rect = ui.available_rect_before_wrap();
+            self.picture_rect = Some(image_rect);
             // Never let a cramped pane make the fit math degenerate (a
             // zero/negative size would fall back to 1:1 and show only a corner).
             let avail = image_rect.size().max(egui::vec2(1.0, 1.0));
@@ -4524,7 +4598,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         if video_mode { "geeq (video mode)" } else { "geeq" },
         options,
-        Box::new(|_cc| Ok(Box::new(GeeqApp::new(start_path, video_mode, &launch)))),
+        Box::new(|cc| {
+            let mut app = GeeqApp::new(start_path, video_mode, &launch);
+            app.drag_out = dragout::DragOut::new(cc);
+            Ok(Box::new(app))
+        }),
     )
 }
 
