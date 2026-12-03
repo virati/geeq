@@ -898,14 +898,12 @@ struct GeeqApp {
     radial_held: bool,
     /// The held pointer has left the center, so releasing back there cancels.
     radial_moved: bool,
-    /// When the radial menu opened (or its hold began), for the long press.
-    radial_opened_at: f64,
     /// The radial shows the numbers wheel (1-9, Copy, Delete) instead of
     /// the view options.
     radial_numbers: bool,
     /// In the numbers wheel, a number copies its list instead of tagging.
     radial_copy: bool,
-    /// The file the wheel acts on: a long-pressed row or cell. `None` means
+    /// The file the wheel acts on: the long-pressed file list row. `None` means
     /// the selected file.
     radial_file: Option<PathBuf>,
     /// The pointer went out to the far Move slot: the folder picker is
@@ -913,7 +911,7 @@ struct GeeqApp {
     radial_move: Option<egui::Pos2>,
     /// Folders one level up from the current one, cached per folder.
     folders_above: Option<(PathBuf, Vec<PathBuf>)>,
-    /// A right press on a file row or cell, waiting to become a long press.
+    /// A right press on a file list row, waiting to become a long press.
     press_file: Option<(PathBuf, egui::Pos2, f64)>,
     /// The current right press already opened the wheel, so its release is
     /// not also a right-click (clip stack toggle).
@@ -1077,7 +1075,6 @@ impl GeeqApp {
             radial: None,
             radial_held: false,
             radial_moved: false,
-            radial_opened_at: 0.0,
             radial_numbers: false,
             radial_copy: false,
             radial_file: None,
@@ -2397,10 +2394,7 @@ impl GeeqApp {
                         if resp.clicked() {
                             clicked = Some(idx);
                         }
-                        if resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
-                            self.note_right_press(ctx, &path);
-                        }
-                        if resp.secondary_clicked() && !self.long_press_fired {
+                        if resp.secondary_clicked() {
                             clipped = Some(path);
                         }
                         if resp.hovered() {
@@ -3780,7 +3774,6 @@ impl eframe::App for GeeqApp {
                 self.radial = ui.input(|i| i.pointer.interact_pos());
                 self.radial_held = true;
                 self.radial_moved = false;
-                self.radial_opened_at = ui.input(|i| i.time);
             }
         });
 
@@ -4191,12 +4184,11 @@ impl GeeqApp {
         self.radial = Some(pos);
         self.radial_held = ctx.input(|i| i.pointer.secondary_down());
         self.radial_moved = false;
-        self.radial_opened_at = ctx.input(|i| i.time);
         self.radial_numbers = true;
         self.radial_file = Some(file);
     }
 
-    /// A right press held still on a file row or grid cell turns into the
+    /// A right press held still on a row of the file list turns into the
     /// numbers wheel for that file after `LONG_PRESS`.
     fn check_long_press(&mut self, ctx: &egui::Context) {
         let Some((file, origin, at)) = self.press_file.clone() else { return };
@@ -4214,7 +4206,7 @@ impl GeeqApp {
         }
     }
 
-    /// Notes a right press on a file row or cell (see `check_long_press`).
+    /// Notes a right press on a file list row (see `check_long_press`).
     fn note_right_press(&mut self, ctx: &egui::Context, file: &Path) {
         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
             self.press_file = Some((file.to_path_buf(), pos, ctx.input(|i| i.time)));
@@ -4228,8 +4220,8 @@ impl GeeqApp {
     /// middle (without having left it) keeps the menu open for clicking.
     /// A click outside the ring, the center ✕ or Esc closes it.
     ///
-    /// Holding still in the middle for `LONG_PRESS` swaps the ring for the
-    /// numbers wheel. Past the ring, on one side, sits the far Move slot:
+    /// The numbers wheel (1-9) opens only from the file list (see
+    /// `check_long_press`). Past the ring, on one side, sits the far Move slot:
     /// reaching it opens a column of folders, the ones a level up above it
     /// and the subfolders below it; release on one moves the file there.
     fn show_radial(&mut self, ctx: &egui::Context) {
@@ -4248,17 +4240,7 @@ impl GeeqApp {
         let handle = center + egui::vec2(move_side * reach, 0.0);
 
         let pointer = ctx.input(|i| i.pointer.hover_pos());
-        let now = ctx.input(|i| i.time);
         let in_center = pointer.is_none_or(|p| p.distance(center) <= RADIAL_CENTER);
-        // Held still in the middle: the numbers wheel.
-        if self.radial_held && !self.radial_moved && !self.radial_numbers && in_center && target.is_some() {
-            if now - self.radial_opened_at >= LONG_PRESS {
-                self.radial_numbers = true;
-                self.radial_file = target.clone();
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS - (now - self.radial_opened_at)));
-            }
-        }
         if self.radial_held && !in_center {
             self.radial_moved = true;
         }
@@ -4460,7 +4442,6 @@ impl GeeqApp {
             // Right press on an open menu starts a new hold.
             self.radial_held = true;
             self.radial_moved = false;
-            self.radial_opened_at = now;
         } else if prim_clicked && !pressed_outside {
             chosen = pick();
             if chosen.is_none() {
