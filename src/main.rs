@@ -468,6 +468,68 @@ const SHOW_RAWS_FILE: &str = "show_raws.txt";
 /// Drag-and-drop payload: a file dragged from the list or grid onto a folder.
 struct DraggedFile(PathBuf);
 
+/// Holding the right button still this long opens the numbers wheel.
+const LONG_PRESS: f64 = 0.45;
+
+/// The last delete or move, so it can be undone (Ctrl+Z or the notice).
+enum Undo {
+    /// Trashed; the file's full original path.
+    Trash(PathBuf),
+    Move { from: PathBuf, to: PathBuf },
+}
+
+/// Moves `file` to `dest` (rename, or copy then remove across
+/// filesystems). Never overwrites: an existing `dest` is refused.
+fn move_path(file: &Path, dest: &Path) -> Result<(), String> {
+    if dest.symlink_metadata().is_ok() {
+        return Err(format!("Not moved: {} already exists", dest.display()));
+    }
+    fs::rename(file, dest)
+        .or_else(|_| {
+            fs::copy(file, dest)?;
+            fs::remove_file(file).inspect_err(|_| {
+                let _ = fs::remove_file(dest);
+            })
+        })
+        .map_err(|err| format!("Could not move {}: {err}", file.display()))
+}
+
+/// Puts the newest trashed copy of `original` back where it was. Refuses
+/// if something now sits at that path.
+fn restore_from_trash(original: &Path) -> Result<(), String> {
+    let items = trash::os_limited::list().map_err(|e| format!("Could not read the trash: {e}"))?;
+    let item = items
+        .into_iter()
+        .filter(|i| i.original_path() == original)
+        .max_by_key(|i| i.time_deleted)
+        .ok_or_else(|| format!("{} is no longer in the trash", original.display()))?;
+    trash::os_limited::restore_all([item]).map_err(|e| match e {
+        trash::Error::RestoreCollision { path, .. } => format!("Not restored: {} already exists", path.display()),
+        e => format!("Could not restore {}: {e}", original.display()),
+    })
+}
+
+/// Folders one level up from `dir`: its parent, then the parent's other
+/// subfolders (the siblings), by name.
+fn folders_above(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
+    let Some(parent) = dir.parent() else { return Vec::new() };
+    let mut siblings: Vec<PathBuf> = fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p != dir && (show_hidden || !GeeqApp::is_hidden(p)))
+                .collect()
+        })
+        .unwrap_or_default();
+    siblings.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+    std::iter::once(parent.to_path_buf()).chain(siblings).collect()
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
 /// Frames sampled evenly across a video for its contact-sheet preview: the
 /// midpoints of equal slices spanning the whole duration.
 const VIDEO_PREVIEW_FRAMES: usize = 10;
@@ -836,6 +898,29 @@ struct GeeqApp {
     radial_held: bool,
     /// The held pointer has left the center, so releasing back there cancels.
     radial_moved: bool,
+    /// When the radial menu opened (or its hold began), for the long press.
+    radial_opened_at: f64,
+    /// The radial shows the numbers wheel (1-9, Copy, Delete) instead of
+    /// the view options.
+    radial_numbers: bool,
+    /// In the numbers wheel, a number copies its list instead of tagging.
+    radial_copy: bool,
+    /// The file the wheel acts on: a long-pressed row or cell. `None` means
+    /// the selected file.
+    radial_file: Option<PathBuf>,
+    /// The pointer went out to the far Move slot: the folder picker is
+    /// open, at this point.
+    radial_move: Option<egui::Pos2>,
+    /// Folders one level up from the current one, cached per folder.
+    folders_above: Option<(PathBuf, Vec<PathBuf>)>,
+    /// A right press on a file row or cell, waiting to become a long press.
+    press_file: Option<(PathBuf, egui::Pos2, f64)>,
+    /// The current right press already opened the wheel, so its release is
+    /// not also a right-click (clip stack toggle).
+    long_press_fired: bool,
+    /// The last delete/move result line, and how to undo it.
+    notice: Option<String>,
+    undo: Option<Undo>,
     /// Columns in the grid as last laid out, so Up/Down can move by a row.
     grid_cols: usize,
     /// Scroll the grid to the selected cell on the next frame.
@@ -992,6 +1077,16 @@ impl GeeqApp {
             radial: None,
             radial_held: false,
             radial_moved: false,
+            radial_opened_at: 0.0,
+            radial_numbers: false,
+            radial_copy: false,
+            radial_file: None,
+            radial_move: None,
+            folders_above: None,
+            press_file: None,
+            long_press_fired: false,
+            notice: None,
+            undo: None,
             grid_cols: 1,
             grid_scroll_pending: true,
             list_scroll_pending: false,
@@ -1112,6 +1207,7 @@ impl GeeqApp {
     /// Re-lists the current directory's contents without touching the
     /// current selection (used when toggling the "show hidden" option).
     fn rescan_dir(&mut self) {
+        self.folders_above = None;
         self.subdirs.clear();
         self.files.clear();
         self.error = None;
@@ -1213,6 +1309,15 @@ impl GeeqApp {
                 .collect();
             let _ = sharpness_tx.send((gen, points));
         });
+    }
+
+    /// Folders one level up (parent, then siblings), cached per folder.
+    fn up_folders(&mut self) -> Vec<PathBuf> {
+        if self.folders_above.as_ref().is_none_or(|(dir, _)| *dir != self.current_dir) {
+            let list = folders_above(&self.current_dir, self.show_hidden);
+            self.folders_above = Some((self.current_dir.clone(), list));
+        }
+        self.folders_above.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
     }
 
     fn navigate_to(&mut self, dir: PathBuf) {
@@ -1497,32 +1602,80 @@ impl GeeqApp {
             return;
         }
         let dest = dir.join(name);
-        if dest.exists() {
-            self.error = Some(format!("Not moved: {} already exists", dest.display()));
+        if let Err(err) = move_path(&file, &dest) {
+            self.notice = Some(err);
+            self.undo = None;
             return;
         }
-        let moved = fs::rename(&file, &dest).or_else(|_| {
-            fs::copy(&file, &dest)?;
-            fs::remove_file(&file).inspect_err(|_| {
-                let _ = fs::remove_file(&dest);
-            })
-        });
-        if let Err(err) = moved {
-            self.error = Some(format!("Could not move {}: {err}", file.display()));
-            return;
-        }
-        self.error = None;
+        self.notice = Some(format!("Moved {} to {}", file_name_of(&file), dir.display()));
+        self.undo = Some(Undo::Move { from: file.clone(), to: dest.clone() });
+        self.forget_file(ctx, file, Some(dest));
+    }
 
-        if let Some(entry) = self.clip_stack.iter_mut().find(|p| **p == file) {
-            *entry = dest.clone();
-            ctx.copy_text(self.clip_stack_text());
+    /// Moves `file` to the freedesktop trash (never a plain delete).
+    fn trash_file(&mut self, ctx: &egui::Context, file: PathBuf) {
+        let original = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        if let Err(e) = trash::delete(&file) {
+            self.notice = Some(format!("Could not move {} to the trash: {e}", file.display()));
+            self.undo = None;
+            return;
         }
-        if self.tag_marks.contains_key(&file) {
-            for entry in self.tags.iter_mut().flatten().filter(|p| **p == file) {
-                *entry = dest.clone();
+        self.notice = Some(format!("Moved {} to the trash", file.display()));
+        self.undo = Some(Undo::Trash(original));
+        self.forget_file(ctx, file, None);
+    }
+
+    /// Undoes the last delete or move, refusing to overwrite anything now
+    /// in the way, then opens the file again if it is back in this folder.
+    fn undo_last(&mut self, ctx: &egui::Context) {
+        let Some(undo) = self.undo.take() else { return };
+        let (result, back) = match &undo {
+            Undo::Trash(original) => (restore_from_trash(original), original.clone()),
+            Undo::Move { from, to } => (move_path(to, from), from.clone()),
+        };
+        if let Err(err) = result {
+            self.notice = Some(err);
+            return;
+        }
+        if let Undo::Move { to, .. } = &undo {
+            self.forget_file(ctx, to.clone(), Some(back.clone()));
+        }
+        self.notice = Some(format!("Undone: {} is back", back.display()));
+        self.rescan_dir();
+        let back = fs::canonicalize(&back).unwrap_or(back);
+        if let Some(i) = self.files.iter().position(|p| fs::canonicalize(p).is_ok_and(|p| p == back)) {
+            self.open_index(i);
+            self.list_scroll_pending = true;
+            self.grid_scroll_pending = true;
+        }
+    }
+
+    /// After `file` was moved to `dest` (or trashed, `None`): the clip
+    /// stack and tags follow it (or drop it), and if it was the open file
+    /// the next one opens.
+    fn forget_file(&mut self, ctx: &egui::Context, file: PathBuf, dest: Option<PathBuf>) {
+        self.error = None;
+        match &dest {
+            Some(dest) => {
+                if let Some(entry) = self.clip_stack.iter_mut().find(|p| **p == file) {
+                    *entry = dest.clone();
+                    ctx.copy_text(self.clip_stack_text());
+                }
+                for entry in self.tags.iter_mut().flatten().filter(|p| **p == file) {
+                    *entry = dest.clone();
+                }
             }
-            self.rebuild_tag_marks();
+            None => {
+                if self.clip_stack.contains(&file) {
+                    self.clip_stack.retain(|p| *p != file);
+                    ctx.copy_text(self.clip_stack_text());
+                }
+                for list in self.tags.iter_mut() {
+                    list.retain(|p| *p != file);
+                }
+            }
         }
+        self.rebuild_tag_marks();
         self.exposure_points.retain(|p| p.path != file);
         self.sharpness_points.retain(|p| p.path != file);
         let was_open = self.selected_file.as_ref() == Some(&file);
@@ -2244,7 +2397,10 @@ impl GeeqApp {
                         if resp.clicked() {
                             clicked = Some(idx);
                         }
-                        if resp.secondary_clicked() {
+                        if resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
+                            self.note_right_press(ctx, &path);
+                        }
+                        if resp.secondary_clicked() && !self.long_press_fired {
                             clipped = Some(path);
                         }
                         if resp.hovered() {
@@ -2964,8 +3120,7 @@ impl eframe::App for GeeqApp {
         if self.radial.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.radial = None;
-            self.radial_held = false;
+            self.close_radial();
         }
         self.handle_nav_keys(ctx);
         self.drain_load_messages(ctx);
@@ -3020,7 +3175,13 @@ impl eframe::App for GeeqApp {
             return;
         }
 
+        if !ctx.wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.undo_last(ctx);
+        }
+
         self.drag_out(ctx);
+        self.show_drop_targets(ctx);
+        self.show_notice(ctx);
 
         // While a file is being dragged, its name follows the pointer.
         if let Some(dragged) = egui::DragAndDrop::payload::<DraggedFile>(ctx) {
@@ -3472,13 +3633,16 @@ impl eframe::App for GeeqApp {
                                     let is_selected = self.selected_index == Some(idx);
                                     let resp = ui
                                         .selectable_label(is_selected, label)
-                                        .on_hover_text("Right-click to add/remove from the clipboard stack; drag onto a folder to move")
+                                        .on_hover_text("Right-click: add/remove in the clipboard stack. Hold right: tags 1-9, Delete, Move. Drag onto a folder to move")
                                         .interact(egui::Sense::click_and_drag());
                                     resp.dnd_set_drag_payload(DraggedFile(file.clone()));
                                     if resp.clicked() {
                                         self.select_index(idx);
                                     }
-                                    if resp.secondary_clicked() {
+                                    if resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
+                                        self.note_right_press(ctx, &file);
+                                    }
+                                    if resp.secondary_clicked() && !self.long_press_fired {
                                         self.toggle_clip_stack(ctx, file);
                                     }
                                     if is_selected && std::mem::take(&mut self.list_scroll_pending) {
@@ -3612,12 +3776,15 @@ impl eframe::App for GeeqApp {
                     .input(|i| i.pointer.interact_pos())
                     .is_some_and(|p| central_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id()));
             if opens_radial {
+                self.close_radial();
                 self.radial = ui.input(|i| i.pointer.interact_pos());
                 self.radial_held = true;
                 self.radial_moved = false;
+                self.radial_opened_at = ui.input(|i| i.time);
             }
         });
 
+        self.check_long_press(ctx);
         self.show_radial(ctx);
     }
 }
@@ -3643,6 +3810,11 @@ enum RadialAction {
     Player,
     Reader,
     Snaplite,
+    /// Numbers wheel: put the file in tag list N (or copy list N).
+    Tag(usize),
+    /// Numbers wheel: switch the numbers between tagging and copying.
+    CopyMode,
+    Delete,
 }
 
 /// Distance from the menu's center to each slot, and each slot's radius.
@@ -3650,6 +3822,10 @@ const RADIAL_RING: f32 = 112.0;
 const RADIAL_ITEM: f32 = 33.0;
 /// Pointer within this of the center highlights nothing (the ✕).
 const RADIAL_CENTER: f32 = 22.0;
+/// How far past the ring the far Move slot sits, and the row height of
+/// its folder column.
+const RADIAL_MOVE_GAP: f32 = 80.0;
+const RADIAL_ROW: f32 = 22.0;
 
 impl GeeqApp {
     /// Switches between the full and compact UI, resetting the panels to
@@ -3658,13 +3834,35 @@ impl GeeqApp {
         self.compact = compact;
         self.show_nav_panel = !compact;
         self.show_info_panel = !compact;
-        self.radial = None;
-        self.radial_held = false;
+        self.close_radial();
     }
 
     /// The radial menu's slots, clockwise from the top: action, label,
     /// whether it's currently on, and a hover hint.
     fn radial_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
+        if self.radial_numbers {
+            let file = self.radial_target();
+            let mut items = vec![(
+                RadialAction::CopyMode,
+                "📋\nCopy".to_string(),
+                self.radial_copy,
+                "Switch the numbers to copying a list's files to the clipboard",
+            )];
+            for (i, list) in self.tags.iter().enumerate() {
+                let (label, on, hint) = if self.radial_copy {
+                    (format!("{}\ncopy {}", i + 1, list.len()), !list.is_empty(), "Copy this list's files to the clipboard")
+                } else {
+                    let label = if list.is_empty() { (i + 1).to_string() } else { format!("{}\n({})", i + 1, list.len()) };
+                    let on = file.as_ref().is_some_and(|f| list.contains(f));
+                    (label, on, "Put this file in this numbered list (again takes it out)")
+                };
+                items.push((RadialAction::Tag(i), label, on, hint));
+            }
+            if file.is_some() {
+                items.push((RadialAction::Delete, "🗑\nDelete".to_string(), false, "Move this file to the trash (Ctrl+Z undoes)"));
+            }
+            return items;
+        }
         let video = if self.video_mode {
             "only"
         } else {
@@ -3698,6 +3896,9 @@ impl GeeqApp {
         if let Some(path) = &self.selected_file {
             let on = self.clip_stack.contains(path);
             items.push((RadialAction::Clip, "📋\nClip".to_string(), on, "Add/remove this file in the clip stack (\\)"));
+        }
+        if self.selected_file.is_some() {
+            items.push((RadialAction::Delete, "🗑\nDelete".to_string(), false, "Move this file to the trash (Ctrl+Z undoes)"));
         }
         if self.video.is_some() {
             items.push((RadialAction::Player, "🎞\nPlayer".to_string(), false, "Play this video in smplayer"));
@@ -3809,6 +4010,28 @@ impl GeeqApp {
             RadialAction::Up => self.navigate_up(),
             RadialAction::Options => self.show_options = !self.show_options,
             RadialAction::FullUi => self.set_compact(false),
+            RadialAction::CopyMode => {
+                self.radial_copy = !self.radial_copy;
+                return true;
+            }
+            RadialAction::Tag(i) => {
+                if self.radial_copy {
+                    if self.tags[i].is_empty() {
+                        self.notice = Some(format!("Tag {} is empty: nothing copied", i + 1));
+                    } else {
+                        ctx.copy_text(self.tag_text(i));
+                        self.notice = Some(format!("Copied tag {} ({} files) to the clipboard", i + 1, self.tags[i].len()));
+                    }
+                    self.undo = None;
+                } else if let Some(file) = self.radial_target() {
+                    self.toggle_tag(ctx, i, file);
+                }
+            }
+            RadialAction::Delete => {
+                if let Some(file) = self.radial_target() {
+                    self.trash_file(ctx, file);
+                }
+            }
         }
         false
     }
@@ -3820,9 +4043,6 @@ impl GeeqApp {
     fn drag_out(&mut self, ctx: &egui::Context) {
         // Set again below, only if the picture is drawn this frame.
         let picture_rect = self.picture_rect.take();
-        if self.drag_out.is_none() {
-            return;
-        }
         let (pressed, down, origin, pos) = ctx.input(|i| {
             (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos())
         });
@@ -3838,7 +4058,14 @@ impl GeeqApp {
             return;
         }
         let Some(pos) = pos else { return };
-        if self.drag_out_started || ctx.screen_rect().contains(pos) {
+        // Dragging the picture (when it isn't zoomed in, so the drag
+        // doesn't pan) carries its file, like a row: the folders show.
+        if let (Some(path), Some(o)) = (&self.picture_press, origin) {
+            if self.zoom <= ZOOM_MIN && pos.distance(o) > 12.0 && !egui::DragAndDrop::has_any_payload(ctx) && !self.drag_out_started {
+                egui::DragAndDrop::set_payload(ctx, DraggedFile(path.clone()));
+            }
+        }
+        if self.drag_out.is_none() || self.drag_out_started || ctx.screen_rect().contains(pos) {
             return;
         }
         let path = egui::DragAndDrop::payload::<DraggedFile>(ctx)
@@ -3854,6 +4081,84 @@ impl GeeqApp {
         }
     }
 
+    /// While a file is dragged: the folders one level up (the parent and
+    /// its other subfolders) along the top of the window as drop targets,
+    /// plus the subfolders when the folder panel is hidden. Dropping on one
+    /// moves the file there; past the window edge it still goes to other
+    /// apps.
+    fn show_drop_targets(&mut self, ctx: &egui::Context) {
+        if egui::DragAndDrop::payload::<DraggedFile>(ctx).is_none() {
+            return;
+        }
+        let above = self.up_folders();
+        let below = if self.show_nav_panel { Vec::new() } else { self.subdirs.clone() };
+        if above.is_empty() && below.is_empty() {
+            return;
+        }
+        let parent = self.current_dir.parent().map(Path::to_path_buf);
+        let screen = ctx.screen_rect();
+        let mut dropped = None;
+        egui::Area::new(egui::Id::new("geeq_drop_targets"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(Color32::from_black_alpha(220)).show(ui, |ui| {
+                    ui.set_max_width(screen.width() * 0.7);
+                    egui::ScrollArea::vertical().max_height(screen.height() * 0.45).show(ui, |ui| {
+                        for (title, list) in [("Drop to move up a level:", above), ("Or into a subfolder:", below)] {
+                            if list.is_empty() {
+                                continue;
+                            }
+                            ui.label(egui::RichText::new(title).small());
+                            ui.horizontal_wrapped(|ui| {
+                                for dir in list {
+                                    let icon = if Some(&dir) == parent.as_ref() { "⬆" } else { "📁" };
+                                    let resp = ui.selectable_label(false, format!("{icon} {}", file_name_of(&dir)));
+                                    if resp.dnd_hover_payload::<DraggedFile>().is_some() {
+                                        ui.painter().rect_stroke(resp.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                                    }
+                                    if let Some(dragged) = resp.dnd_release_payload::<DraggedFile>() {
+                                        dropped = Some((dragged.0.clone(), dir));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+        if let Some((file, dir)) = dropped {
+            self.move_file_to_dir(ctx, file, dir);
+        }
+    }
+
+    /// The last delete/move/copy line along the bottom, with Undo.
+    fn show_notice(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.notice.clone() else { return };
+        let mut undo = false;
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("geeq_notice"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -10.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(Color32::from_black_alpha(220)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&text);
+                        if self.undo.is_some() && ui.button("Undo (Ctrl+Z)").clicked() {
+                            undo = true;
+                        }
+                        if ui.small_button("✕").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if undo {
+            self.undo_last(ctx);
+        } else if dismiss {
+            self.notice = None;
+        }
+    }
+
     /// Whether a drag may pan the picture pane. egui pans on a drag with
     /// any button, but the right button belongs to the radial menu (and
     /// to clipping grid cells): no panning while it is down, on the frame
@@ -3865,43 +4170,165 @@ impl GeeqApp {
             })
     }
 
+    /// Shuts the radial menu and resets its modes.
+    fn close_radial(&mut self) {
+        self.radial = None;
+        self.radial_held = false;
+        self.radial_numbers = false;
+        self.radial_copy = false;
+        self.radial_file = None;
+        self.radial_move = None;
+    }
+
+    /// The file the radial's file actions (tags, Delete, Move) act on.
+    fn radial_target(&self) -> Option<PathBuf> {
+        self.radial_file.clone().or_else(|| self.selected_file.clone())
+    }
+
+    /// Opens the numbers wheel at `pos` for `file` (a long right-press).
+    fn open_numbers_wheel(&mut self, ctx: &egui::Context, pos: egui::Pos2, file: PathBuf) {
+        self.close_radial();
+        self.radial = Some(pos);
+        self.radial_held = ctx.input(|i| i.pointer.secondary_down());
+        self.radial_moved = false;
+        self.radial_opened_at = ctx.input(|i| i.time);
+        self.radial_numbers = true;
+        self.radial_file = Some(file);
+    }
+
+    /// A right press held still on a file row or grid cell turns into the
+    /// numbers wheel for that file after `LONG_PRESS`.
+    fn check_long_press(&mut self, ctx: &egui::Context) {
+        let Some((file, origin, at)) = self.press_file.clone() else { return };
+        let (down, pos, now) = ctx.input(|i| (i.pointer.secondary_down(), i.pointer.latest_pos(), i.time));
+        if !down || self.radial.is_some() || pos.is_none_or(|p| p.distance(origin) > 8.0) {
+            self.press_file = None;
+            return;
+        }
+        if now - at >= LONG_PRESS {
+            self.press_file = None;
+            self.long_press_fired = true;
+            self.open_numbers_wheel(ctx, origin, file);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS - (now - at)));
+        }
+    }
+
+    /// Notes a right press on a file row or cell (see `check_long_press`).
+    fn note_right_press(&mut self, ctx: &egui::Context, file: &Path) {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            self.press_file = Some((file.to_path_buf(), pos, ctx.input(|i| i.time)));
+            self.long_press_fired = false;
+        }
+    }
+
     /// The right-click radial menu: a hazy ring of labels around where the
     /// right button went down, kept fully on screen. Hold the button, move
     /// toward a label to highlight it, release to pick it; release in the
     /// middle (without having left it) keeps the menu open for clicking.
     /// A click outside the ring, the center ✕ or Esc closes it.
+    ///
+    /// Holding still in the middle for `LONG_PRESS` swaps the ring for the
+    /// numbers wheel. Past the ring, on one side, sits the far Move slot:
+    /// reaching it opens a column of folders, the ones a level up above it
+    /// and the subfolders below it; release on one moves the file there.
     fn show_radial(&mut self, ctx: &egui::Context) {
         let Some(center) = self.radial else { return };
-        let items = self.radial_items();
-        let outer = RADIAL_RING + RADIAL_ITEM + 8.0;
+        let target = self.radial_target();
         let screen = ctx.screen_rect();
+        let outer = RADIAL_RING + RADIAL_ITEM + 8.0;
+        let reach = RADIAL_RING + RADIAL_ITEM + RADIAL_MOVE_GAP;
+        // The Move slot goes on whichever side has room for it.
         let center = egui::pos2(
             center.x.min(screen.right() - outer).max(screen.left() + outer),
             center.y.min(screen.bottom() - outer).max(screen.top() + outer),
         );
+        let move_side = if center.x + reach + 120.0 < screen.right() || center.x - reach - 120.0 < screen.left() { 1.0 } else { -1.0 };
         self.radial = Some(center);
+        let handle = center + egui::vec2(move_side * reach, 0.0);
 
-        let n = items.len();
-        let slot_angle = |i: usize| -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / n as f32;
-        // Highlight by direction, like a pie: anywhere past the ✕ counts,
-        // so a short flick toward a label is enough.
         let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let now = ctx.input(|i| i.time);
         let in_center = pointer.is_none_or(|p| p.distance(center) <= RADIAL_CENTER);
-        let highlight = pointer.filter(|_| !in_center).map(|p| {
-            let d = p - center;
-            let turn = (d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-            (turn / std::f32::consts::TAU * n as f32).round() as usize % n
-        });
+        // Held still in the middle: the numbers wheel.
+        if self.radial_held && !self.radial_moved && !self.radial_numbers && in_center && target.is_some() {
+            if now - self.radial_opened_at >= LONG_PRESS {
+                self.radial_numbers = true;
+                self.radial_file = target.clone();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS - (now - self.radial_opened_at)));
+            }
+        }
         if self.radial_held && !in_center {
             self.radial_moved = true;
         }
 
+        // The far Move slot: past the ring, toward the handle.
+        if target.is_some() {
+            if let Some(p) = pointer {
+                let d = p - center;
+                let toward = d.x * move_side > 0.0 && d.y.abs() < d.x.abs() * 0.7;
+                if self.radial_move.is_none() && toward && d.length() > RADIAL_RING + RADIAL_ITEM + 6.0 {
+                    self.radial_move = Some(handle);
+                } else if self.radial_move.is_some() && d.length() < RADIAL_RING + RADIAL_ITEM {
+                    self.radial_move = None;
+                }
+            }
+        } else {
+            self.radial_move = None;
+        }
+
+        let items = self.radial_items();
+        let n = items.len();
+        let slot_angle = |i: usize| -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / n as f32;
+        // Highlight by direction, like a pie: anywhere past the ✕ counts,
+        // so a short flick toward a label is enough.
+        let highlight = pointer.filter(|_| !in_center && self.radial_move.is_none()).map(|p| {
+            let d = p - center;
+            let turn = (d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+            (turn / std::f32::consts::TAU * n as f32).round() as usize % n
+        });
+
+        // The folder column of the Move picker: rows above the handle (a
+        // level up) and below it (subfolders), as many as fit.
+        let mut rows: Vec<(f32, String, Option<PathBuf>)> = Vec::new();
+        if self.radial_move.is_some() {
+            let above = self.up_folders();
+            let below = self.subdirs.clone();
+            let fit = |room: f32| ((room - 8.0) / RADIAL_ROW).floor().max(0.0) as usize;
+            for (list, room, sign) in [(above, handle.y - screen.top() - 24.0, -1.0), (below, screen.bottom() - handle.y - 24.0, 1.0)] {
+                let max = fit(room);
+                let shown = if list.len() > max { max.saturating_sub(1) } else { list.len() };
+                for (k, dir) in list.iter().take(shown).enumerate() {
+                    let up = sign < 0.0 && k == 0 && Some(dir.as_path()) == self.current_dir.parent();
+                    let name = file_name_of(dir);
+                    let name = if name.chars().count() > 32 { format!("{}…", name.chars().take(31).collect::<String>()) } else { name };
+                    let label = format!("{} {name}", if up { "⬆" } else { "📁" });
+                    rows.push((sign * (k + 1) as f32 * RADIAL_ROW, label, Some(dir.clone())));
+                }
+                if list.len() > shown {
+                    rows.push((sign * (shown + 1) as f32 * RADIAL_ROW, format!("+{} more: release on Move… to choose", list.len() - shown), None));
+                }
+            }
+        }
+        // In the picker: the row under the pointer (0.0 offset is the
+        // handle itself, which opens the folder chooser).
+        let move_pick: Option<Option<PathBuf>> = self.radial_move.and(pointer).and_then(|p| {
+            let dy = p.y - handle.y;
+            if dy.abs() <= RADIAL_ROW / 2.0 {
+                return Some(None);
+            }
+            rows.iter()
+                .find(|(off, _, dir)| dir.is_some() && (dy - off).abs() <= RADIAL_ROW / 2.0)
+                .map(|(_, _, dir)| dir.clone())
+        });
+
         egui::Area::new(egui::Id::new("geeq_radial"))
             .order(egui::Order::Foreground)
-            .fixed_pos(center - egui::Vec2::splat(outer))
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 // Swallows clicks and drags on the disc.
-                ui.allocate_exact_size(egui::Vec2::splat(outer * 2.0), egui::Sense::click_and_drag());
+                ui.allocate_exact_size(screen.size(), egui::Sense::hover());
                 let painter = ui.painter();
 
                 // Hazy ring: dark at the label circle, fading to clear on
@@ -3915,97 +4342,156 @@ impl GeeqApp {
                     r += 2.0;
                 }
 
+                let label_at = |pos: egui::Pos2, text: String, color: Color32, size: f32, lit: bool| {
+                    let galley = painter.layout(text, egui::FontId::proportional(size), color, f32::INFINITY);
+                    let text_rect = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
+                    if lit {
+                        let box_rect = text_rect.expand2(egui::vec2(8.0, 3.0));
+                        painter.rect_filled(box_rect, 6.0, Color32::from_white_alpha(28));
+                        painter.rect_stroke(box_rect, 6.0, egui::Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Outside);
+                    }
+                    // Dark outline keeps the text readable on bright photos.
+                    for off in [egui::vec2(1.0, 1.0), egui::vec2(-1.0, 1.0), egui::vec2(1.0, -1.0), egui::vec2(-1.0, -1.0)] {
+                        painter.galley_with_override_text_color(text_rect.min + off, galley.clone(), Color32::from_black_alpha(200));
+                    }
+                    painter.galley(text_rect.min, galley, color);
+                };
+
                 for (i, (_, label, on, _)) in items.iter().enumerate() {
                     let angle = slot_angle(i);
                     let pos = center + RADIAL_RING * egui::vec2(angle.cos(), angle.sin());
                     let color = if *on { Color32::from_rgb(140, 195, 255) } else { Color32::WHITE };
-                    let galley = painter.layout(
-                        label.clone(),
-                        egui::FontId::proportional(13.0),
-                        color,
-                        f32::INFINITY,
-                    );
-                    let text_rect = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
-                    if highlight == Some(i) {
-                        let box_rect = text_rect.expand2(egui::vec2(8.0, 4.0));
-                        painter.rect_filled(box_rect, 6.0, Color32::from_white_alpha(28));
-                        painter.rect_stroke(
-                            box_rect,
-                            6.0,
-                            egui::Stroke::new(1.5, Color32::WHITE),
-                            egui::StrokeKind::Outside,
+                    let size = if self.radial_numbers { 15.0 } else { 13.0 };
+                    label_at(pos, label.clone(), color, size, highlight == Some(i));
+                }
+
+                if target.is_some() {
+                    // A faint spoke out to the far Move slot.
+                    let from = center + egui::vec2(move_side * (RADIAL_RING + RADIAL_ITEM + 4.0), 0.0);
+                    let to = handle - egui::vec2(move_side * 30.0, 0.0);
+                    painter.line_segment([from, to], egui::Stroke::new(2.0_f32, Color32::from_white_alpha(60)));
+                    if self.radial_move.is_some() {
+                        let top = rows.iter().map(|r| r.0).fold(0.0f32, f32::min);
+                        let bottom = rows.iter().map(|r| r.0).fold(0.0f32, f32::max);
+                        let band = egui::Rect::from_min_max(
+                            egui::pos2(handle.x - 150.0, handle.y + top - RADIAL_ROW / 2.0 - 4.0),
+                            egui::pos2(handle.x + 150.0, handle.y + bottom + RADIAL_ROW / 2.0 + 4.0),
                         );
+                        painter.rect_filled(band, 8.0, Color32::from_black_alpha(150));
+                        for (off, label, dir) in &rows {
+                            let lit = dir.is_some() && move_pick.as_ref().is_some_and(|m| m == dir);
+                            let color = if dir.is_some() { Color32::WHITE } else { Color32::GRAY };
+                            label_at(handle + egui::vec2(0.0, *off), label.clone(), color, 13.0, lit);
+                        }
                     }
-                    // Dark outline keeps the text readable on bright photos.
-                    for off in [egui::vec2(1.0, 1.0), egui::vec2(-1.0, 1.0), egui::vec2(1.0, -1.0), egui::vec2(-1.0, -1.0)] {
-                        painter.galley_with_override_text_color(
-                            text_rect.min + off,
-                            galley.clone(),
-                            Color32::from_black_alpha(200),
-                        );
-                    }
-                    painter.galley(text_rect.min, galley, color);
+                    label_at(handle, "➜ Move…".to_string(), Color32::from_rgb(255, 210, 120), 14.0, matches!(move_pick, Some(None)));
                 }
 
                 let fill = if in_center && pointer.is_some() { Color32::from_black_alpha(190) } else { Color32::from_black_alpha(120) };
                 painter.circle_filled(center, 16.0, fill);
                 painter.text(center, egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(15.0), Color32::WHITE);
 
+                // In the Move picker, its hint goes along the top, clear of
+                // the folder column.
+                if self.radial_move.is_some() {
+                    let galley = painter.layout_no_wrap(
+                        "Up: folders a level up · Down: subfolders · release on one to move the file there".to_string(),
+                        egui::FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
+                    let mut rect = egui::Align2::CENTER_TOP.anchor_size(egui::pos2(handle.x, screen.top() + 4.0), galley.size());
+                    rect = rect.translate(egui::vec2((screen.right() - 6.0 - rect.right()).min(0.0), 0.0));
+                    rect = rect.translate(egui::vec2((screen.left() + 6.0 - rect.left()).max(0.0), 0.0));
+                    painter.rect_filled(rect.expand2(egui::vec2(6.0, 3.0)), 4.0, Color32::from_black_alpha(170));
+                    painter.galley(rect.min, galley, Color32::WHITE);
+                }
                 // What the highlighted slot does, under (or above) the ring.
-                if let Some(i) = highlight {
+                if let Some(hint) = highlight.map(|i| items[i].3.to_string()) {
                     let below = center.y + outer + 24.0 < screen.bottom();
                     let (at, align) = if below {
                         (center + egui::vec2(0.0, outer + 4.0), egui::Align2::CENTER_TOP)
                     } else {
                         (center - egui::vec2(0.0, outer + 4.0), egui::Align2::CENTER_BOTTOM)
                     };
-                    let galley = painter.layout_no_wrap(items[i].3.to_string(), egui::FontId::proportional(12.0), Color32::WHITE);
+                    let galley = painter.layout_no_wrap(hint, egui::FontId::proportional(12.0), Color32::WHITE);
                     let rect = align.anchor_size(at, galley.size());
                     painter.rect_filled(rect.expand2(egui::vec2(6.0, 3.0)), 4.0, Color32::from_black_alpha(170));
                     painter.galley(rect.min, galley, Color32::WHITE);
                 }
             });
 
+        // Outside the ring and the Move picker.
+        let away = |p: egui::Pos2| {
+            p.distance(center) > outer && (self.radial_move.is_none() || (p.x - handle.x).abs() > 160.0)
+                && (target.is_none() || p.distance(handle) > 60.0)
+        };
         let (sec_released, sec_pressed, prim_clicked, pressed_outside) = ctx.input(|i| {
             (
                 i.pointer.button_released(egui::PointerButton::Secondary),
                 i.pointer.button_pressed(egui::PointerButton::Secondary),
                 i.pointer.button_clicked(egui::PointerButton::Primary),
-                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| p.distance(center) > outer),
+                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(away),
             )
         });
 
+        enum Pick {
+            Action(RadialAction),
+            MoveTo(PathBuf),
+            ChooseFolder,
+        }
+        let pick = || match &move_pick {
+            Some(Some(dir)) => Some(Pick::MoveTo(dir.clone())),
+            Some(None) => Some(Pick::ChooseFolder),
+            None => highlight.map(|i| Pick::Action(items[i].0)),
+        };
         let mut chosen = None;
         let mut close = pressed_outside;
         if self.radial_held {
             if sec_released {
                 self.radial_held = false;
-                match highlight {
-                    Some(i) => chosen = Some(items[i].0),
-                    // Back in the middle after moving out: cancel. A plain
-                    // right-click stays open for clicking.
-                    None => close = self.radial_moved,
+                chosen = pick();
+                // Back in the middle after moving out: cancel. A plain
+                // right-click stays open for clicking.
+                if chosen.is_none() {
+                    close = self.radial_moved;
                 }
             }
         } else if sec_pressed && !pressed_outside {
             // Right press on an open menu starts a new hold.
             self.radial_held = true;
             self.radial_moved = false;
+            self.radial_opened_at = now;
         } else if prim_clicked && !pressed_outside {
-            match highlight {
-                Some(i) => chosen = Some(items[i].0),
-                None => close = true,
-            }
-        }
-
-        if let Some(action) = chosen {
-            if !self.radial_action(ctx, action) {
+            chosen = pick();
+            if chosen.is_none() {
                 close = true;
             }
         }
+
+        match chosen {
+            Some(Pick::Action(action)) => {
+                if !self.radial_action(ctx, action) {
+                    close = true;
+                }
+            }
+            Some(Pick::MoveTo(dir)) => {
+                if let Some(file) = target {
+                    self.move_file_to_dir(ctx, file, dir);
+                }
+                close = true;
+            }
+            Some(Pick::ChooseFolder) => {
+                self.close_radial();
+                if let Some(file) = target {
+                    if let Some(dir) = rfd::FileDialog::new().set_directory(&self.current_dir).pick_folder() {
+                        self.move_file_to_dir(ctx, file, dir);
+                    }
+                }
+            }
+            None => {}
+        }
         if close {
-            self.radial = None;
-            self.radial_held = false;
+            self.close_radial();
         }
     }
 
@@ -4785,6 +5271,59 @@ mod gif_tests {
     }
 }
 
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("geeq-move-test-{name}-{}", std::process::id()));
+        let _ = fs::create_dir_all(dir.join("a/cur"));
+        let _ = fs::create_dir_all(dir.join("a/sib"));
+        let _ = fs::create_dir_all(dir.join("a/.hid"));
+        let _ = fs::create_dir_all(dir.join("a/cur/sub"));
+        fs::write(dir.join("a/cur/p.jpg"), b"one").unwrap();
+        fs::write(dir.join("a/sib/p.jpg"), b"two").unwrap();
+        dir
+    }
+
+    #[test]
+    fn move_refuses_a_clash_and_keeps_both_files() {
+        let dir = fixture("clash");
+        let err = move_path(&dir.join("a/cur/p.jpg"), &dir.join("a/sib/p.jpg")).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read(dir.join("a/cur/p.jpg")).unwrap(), b"one");
+        assert_eq!(fs::read(dir.join("a/sib/p.jpg")).unwrap(), b"two");
+        move_path(&dir.join("a/cur/p.jpg"), &dir.join("a/cur/sub/p.jpg")).unwrap();
+        assert!(!dir.join("a/cur/p.jpg").exists());
+        assert_eq!(fs::read(dir.join("a/cur/sub/p.jpg")).unwrap(), b"one");
+    }
+
+    #[test]
+    fn folders_above_are_parent_then_siblings() {
+        let dir = fixture("above");
+        let cur = dir.join("a/cur");
+        assert_eq!(folders_above(&cur, false), vec![dir.join("a"), dir.join("a/sib")]);
+        assert_eq!(folders_above(&cur, true), vec![dir.join("a"), dir.join("a/.hid"), dir.join("a/sib")]);
+    }
+
+    /// Puts a fixture file in the real freedesktop trash and restores it,
+    /// so it is opt-in: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn trash_then_restore_refusing_a_clash() {
+        let dir = fixture("trash");
+        let file = fs::canonicalize(dir.join("a/cur/p.jpg")).unwrap();
+        trash::delete(&file).unwrap();
+        assert!(!file.exists());
+        fs::write(&file, b"new").unwrap();
+        assert!(restore_from_trash(&file).unwrap_err().contains("already exists"));
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        move_path(&file, &dir.join("a/new.jpg")).unwrap();
+        restore_from_trash(&file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"one");
+    }
+}
 
 #[cfg(test)]
 mod snaplite_tests {
