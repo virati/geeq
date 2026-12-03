@@ -914,6 +914,9 @@ struct GeeqApp {
     radial_move: Option<egui::Pos2>,
     /// Folders one level up from the current one, cached per folder.
     folders_above: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Delete was picked: the file, and where the pointer was, until the
+    /// confirm is answered.
+    confirm_delete: Option<(PathBuf, egui::Pos2)>,
     /// The last delete/move result line, and how to undo it.
     notice: Option<String>,
     undo: Option<Undo>,
@@ -1080,6 +1083,7 @@ impl GeeqApp {
             radial_file: None,
             radial_move: None,
             folders_above: None,
+            confirm_delete: None,
             notice: None,
             undo: None,
             grid_cols: 1,
@@ -3114,6 +3118,19 @@ impl eframe::App for GeeqApp {
         {
             self.close_radial();
         }
+        // The delete confirm owns the keyboard until answered: Enter is
+        // Yes, Esc is No, and no other key reaches geeq.
+        let mut confirm_keys = (false, false);
+        if self.confirm_delete.is_some() {
+            confirm_keys = ctx.input_mut(|i| {
+                let keys = (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                );
+                i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+                keys
+            });
+        }
         self.handle_nav_keys(ctx);
         self.drain_load_messages(ctx);
         self.drain_pull();
@@ -3775,6 +3792,7 @@ impl eframe::App for GeeqApp {
         });
 
         self.show_radial(ctx);
+        self.show_delete_confirm(ctx, confirm_keys);
     }
 }
 
@@ -4111,6 +4129,56 @@ impl GeeqApp {
             });
         if let Some((file, dir)) = dropped {
             self.move_file_to_dir(ctx, file, dir);
+        }
+    }
+
+    /// "Trash this file? No / Yes", opened by picking Delete. No sits
+    /// under the pointer and Yes off to its right, so a stray click can't
+    /// trash it. Enter is Yes; Esc, No or a click outside is No.
+    fn show_delete_confirm(&mut self, ctx: &egui::Context, (enter, esc): (bool, bool)) {
+        let Some((file, at)) = self.confirm_delete.clone() else { return };
+        let mut yes = enter;
+        let mut no = esc;
+        let screen = ctx.screen_rect();
+        // Dim backdrop: a click on it is No.
+        egui::Area::new(egui::Id::new("geeq_confirm_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                if resp.clicked() || resp.secondary_clicked() {
+                    no = true;
+                }
+            });
+        egui::Area::new(egui::Id::new("geeq_confirm_delete"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(at - egui::vec2(40.0, 52.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(Color32::from_rgb(40, 30, 30)).show(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("Trash {}?", file_name_of(&file))).strong());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([70.0, 26.0], egui::Button::new("No (Esc)")).clicked() {
+                            no = true;
+                        }
+                        ui.add_space(90.0);
+                        let yes_button = egui::Button::new(egui::RichText::new("Yes, trash it (Enter)").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(150, 50, 45));
+                        if ui.add_sized([150.0, 26.0], yes_button).clicked() {
+                            yes = true;
+                        }
+                    });
+                });
+            });
+        if yes {
+            self.confirm_delete = None;
+            self.trash_file(ctx, file);
+        } else if no {
+            self.confirm_delete = None;
+            self.notice = Some(format!("Not deleted: {}", file_name_of(&file)));
+            self.undo = None;
         }
     }
 
@@ -4500,8 +4568,9 @@ impl GeeqApp {
                 close = true;
             }
             Some(Pick::Delete) => {
-                if let Some(file) = target.clone() {
-                    self.trash_file(ctx, file);
+                // Only the confirm's Yes trashes it.
+                if let (Some(file), Some(at)) = (target.clone(), pointer) {
+                    self.confirm_delete = Some((file, at));
                 }
                 close = true;
             }
