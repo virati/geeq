@@ -468,9 +468,6 @@ const SHOW_RAWS_FILE: &str = "show_raws.txt";
 /// Drag-and-drop payload: a file dragged from the list or grid onto a folder.
 struct DraggedFile(PathBuf);
 
-/// Holding the right button still this long opens the numbers wheel.
-const LONG_PRESS: f64 = 0.45;
-
 /// The last delete or move, so it can be undone (Ctrl+Z or the notice).
 enum Undo {
     /// Trashed; the file's full original path.
@@ -911,11 +908,6 @@ struct GeeqApp {
     radial_move: Option<egui::Pos2>,
     /// Folders one level up from the current one, cached per folder.
     folders_above: Option<(PathBuf, Vec<PathBuf>)>,
-    /// A right press on a file list row, waiting to become a long press.
-    press_file: Option<(PathBuf, egui::Pos2, f64)>,
-    /// The current right press already opened the wheel, so its release is
-    /// not also a right-click (clip stack toggle).
-    long_press_fired: bool,
     /// The last delete/move result line, and how to undo it.
     notice: Option<String>,
     undo: Option<Undo>,
@@ -1080,8 +1072,6 @@ impl GeeqApp {
             radial_file: None,
             radial_move: None,
             folders_above: None,
-            press_file: None,
-            long_press_fired: false,
             notice: None,
             undo: None,
             grid_cols: 1,
@@ -3627,17 +3617,16 @@ impl eframe::App for GeeqApp {
                                     let is_selected = self.selected_index == Some(idx);
                                     let resp = ui
                                         .selectable_label(is_selected, label)
-                                        .on_hover_text("Right-click: add/remove in the clipboard stack. Hold right: tags 1-9, Delete, Move. Drag onto a folder to move")
+                                        .on_hover_text("Right-click: tags 1-9, Clip, Delete, Move. Drag onto a folder to move")
                                         .interact(egui::Sense::click_and_drag());
                                     resp.dnd_set_drag_payload(DraggedFile(file.clone()));
                                     if resp.clicked() {
                                         self.select_index(idx);
                                     }
                                     if resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
-                                        self.note_right_press(ctx, &file);
-                                    }
-                                    if resp.secondary_clicked() && !self.long_press_fired {
-                                        self.toggle_clip_stack(ctx, file);
+                                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                            self.open_file_radial(ctx, pos, file.clone());
+                                        }
                                     }
                                     if is_selected && std::mem::take(&mut self.list_scroll_pending) {
                                         resp.scroll_to_me(Some(egui::Align::Center));
@@ -3777,7 +3766,6 @@ impl eframe::App for GeeqApp {
             }
         });
 
-        self.check_long_press(ctx);
         self.show_radial(ctx);
     }
 }
@@ -3807,7 +3795,6 @@ enum RadialAction {
     Tag(usize),
     /// Numbers wheel: switch the numbers between tagging and copying.
     CopyMode,
-    Delete,
 }
 
 /// Distance from the menu's center to each slot, and each slot's radius.
@@ -3819,6 +3806,12 @@ const RADIAL_CENTER: f32 = 22.0;
 /// its folder column.
 const RADIAL_MOVE_GAP: f32 = 80.0;
 const RADIAL_ROW: f32 = 22.0;
+/// The file list radial's inner ring of tags 1-9: its radius, and the
+/// distance that splits it from the outer ring.
+const RADIAL_INNER: f32 = 58.0;
+const RADIAL_INNER_SPLIT: f32 = 84.0;
+/// How close the pointer must come to the far Delete slot to pick it.
+const RADIAL_DELETE_HIT: f32 = 40.0;
 
 impl GeeqApp {
     /// Switches between the full and compact UI, resetting the panels to
@@ -3834,27 +3827,11 @@ impl GeeqApp {
     /// whether it's currently on, and a hover hint.
     fn radial_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
         if self.radial_numbers {
-            let file = self.radial_target();
-            let mut items = vec![(
-                RadialAction::CopyMode,
-                "📋\nCopy".to_string(),
-                self.radial_copy,
-                "Switch the numbers to copying a list's files to the clipboard",
-            )];
-            for (i, list) in self.tags.iter().enumerate() {
-                let (label, on, hint) = if self.radial_copy {
-                    (format!("{}\ncopy {}", i + 1, list.len()), !list.is_empty(), "Copy this list's files to the clipboard")
-                } else {
-                    let label = if list.is_empty() { (i + 1).to_string() } else { format!("{}\n({})", i + 1, list.len()) };
-                    let on = file.as_ref().is_some_and(|f| list.contains(f));
-                    (label, on, "Put this file in this numbered list (again takes it out)")
-                };
-                items.push((RadialAction::Tag(i), label, on, hint));
-            }
-            if file.is_some() {
-                items.push((RadialAction::Delete, "🗑\nDelete".to_string(), false, "Move this file to the trash (Ctrl+Z undoes)"));
-            }
-            return items;
+            let on = self.radial_target().is_some_and(|f| self.clip_stack.contains(&f));
+            return vec![
+                (RadialAction::CopyMode, "📋\nCopy list".to_string(), self.radial_copy, "Switch the numbers to copying a list's files to the clipboard"),
+                (RadialAction::Clip, "📎\nClip".to_string(), on, "Add/remove this file in the clip stack"),
+            ];
         }
         let video = if self.video_mode {
             "only"
@@ -3890,9 +3867,6 @@ impl GeeqApp {
             let on = self.clip_stack.contains(path);
             items.push((RadialAction::Clip, "📋\nClip".to_string(), on, "Add/remove this file in the clip stack (\\)"));
         }
-        if self.selected_file.is_some() {
-            items.push((RadialAction::Delete, "🗑\nDelete".to_string(), false, "Move this file to the trash (Ctrl+Z undoes)"));
-        }
         if self.video.is_some() {
             items.push((RadialAction::Player, "🎞\nPlayer".to_string(), false, "Play this video in smplayer"));
         }
@@ -3913,6 +3887,27 @@ impl GeeqApp {
             (RadialAction::Options, "⚙\nOptions".to_string(), self.show_options, "Options panel: looks, slideshow, recent folders"),
         ]);
         items
+    }
+
+    /// The inner ring of the file list's radial: tags 1-9, which tag the
+    /// file, or copy their list while Copy list is on.
+    fn radial_inner_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
+        if !self.radial_numbers {
+            return Vec::new();
+        }
+        let file = self.radial_target();
+        self.tags
+            .iter()
+            .enumerate()
+            .map(|(i, list)| {
+                if self.radial_copy {
+                    (RadialAction::Tag(i), format!("{}", i + 1), !list.is_empty(), "Copy this list's files to the clipboard")
+                } else {
+                    let on = file.as_ref().is_some_and(|f| list.contains(f));
+                    (RadialAction::Tag(i), format!("{}", i + 1), on, "Put this file in this numbered list (again takes it out)")
+                }
+            })
+            .collect()
     }
 
     /// Opens a file in another app: smplayer for the shown video, or the
@@ -3976,7 +3971,7 @@ impl GeeqApp {
                 return true;
             }
             RadialAction::Clip => {
-                if let Some(path) = self.selected_file.clone() {
+                if let Some(path) = self.radial_target() {
                     self.toggle_clip_stack(ctx, path);
                 }
             }
@@ -4018,11 +4013,6 @@ impl GeeqApp {
                     self.undo = None;
                 } else if let Some(file) = self.radial_target() {
                     self.toggle_tag(ctx, i, file);
-                }
-            }
-            RadialAction::Delete => {
-                if let Some(file) = self.radial_target() {
-                    self.trash_file(ctx, file);
                 }
             }
         }
@@ -4178,8 +4168,10 @@ impl GeeqApp {
         self.radial_file.clone().or_else(|| self.selected_file.clone())
     }
 
-    /// Opens the numbers wheel at `pos` for `file` (a long right-press).
-    fn open_numbers_wheel(&mut self, ctx: &egui::Context, pos: egui::Pos2, file: PathBuf) {
+    /// Opens the file list's radial for `file` at `pos` (a right press on
+    /// its row): tags 1-9 on an inner ring, Copy/Clip/Delete outside, and
+    /// the far Move slot. It opens at once; nothing waits on a timer.
+    fn open_file_radial(&mut self, ctx: &egui::Context, pos: egui::Pos2, file: PathBuf) {
         self.close_radial();
         self.radial = Some(pos);
         self.radial_held = ctx.input(|i| i.pointer.secondary_down());
@@ -4188,40 +4180,14 @@ impl GeeqApp {
         self.radial_file = Some(file);
     }
 
-    /// A right press held still on a row of the file list turns into the
-    /// numbers wheel for that file after `LONG_PRESS`.
-    fn check_long_press(&mut self, ctx: &egui::Context) {
-        let Some((file, origin, at)) = self.press_file.clone() else { return };
-        let (down, pos, now) = ctx.input(|i| (i.pointer.secondary_down(), i.pointer.latest_pos(), i.time));
-        if !down || self.radial.is_some() || pos.is_none_or(|p| p.distance(origin) > 8.0) {
-            self.press_file = None;
-            return;
-        }
-        if now - at >= LONG_PRESS {
-            self.press_file = None;
-            self.long_press_fired = true;
-            self.open_numbers_wheel(ctx, origin, file);
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS - (now - at)));
-        }
-    }
-
-    /// Notes a right press on a file list row (see `check_long_press`).
-    fn note_right_press(&mut self, ctx: &egui::Context, file: &Path) {
-        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-            self.press_file = Some((file.to_path_buf(), pos, ctx.input(|i| i.time)));
-            self.long_press_fired = false;
-        }
-    }
-
     /// The right-click radial menu: a hazy ring of labels around where the
     /// right button went down, kept fully on screen. Hold the button, move
     /// toward a label to highlight it, release to pick it; release in the
     /// middle (without having left it) keeps the menu open for clicking.
     /// A click outside the ring, the center ✕ or Esc closes it.
     ///
-    /// The numbers wheel (1-9) opens only from the file list (see
-    /// `check_long_press`). Past the ring, on one side, sits the far Move slot:
+    /// Opened from the file list, it also has an inner ring of tags 1-9
+    /// (`open_file_radial`). Past the ring, on one side, sits the far Move slot:
     /// reaching it opens a column of folders, the ones a level up above it
     /// and the subfolders below it; release on one moves the file there.
     fn show_radial(&mut self, ctx: &egui::Context) {
@@ -4231,15 +4197,23 @@ impl GeeqApp {
         let outer = RADIAL_RING + RADIAL_ITEM + 8.0;
         let reach = RADIAL_RING + RADIAL_ITEM + RADIAL_MOVE_GAP;
         // The Move slot goes on whichever side has room for it.
+        // The file list's radial has far slots on both sides (Move right,
+        // Delete left), so it keeps room for both.
+        let side_room = if self.radial_numbers { (reach + 60.0).min(screen.width() / 2.0) } else { outer };
         let center = egui::pos2(
-            center.x.min(screen.right() - outer).max(screen.left() + outer),
+            center.x.min(screen.right() - side_room).max(screen.left() + side_room),
             center.y.min(screen.bottom() - outer).max(screen.top() + outer),
         );
         let move_side = if center.x + reach + 120.0 < screen.right() || center.x - reach - 120.0 < screen.left() { 1.0 } else { -1.0 };
         self.radial = Some(center);
         let handle = center + egui::vec2(move_side * reach, 0.0);
+        // Delete: only in the file list's radial, far out on the side
+        // opposite Move, never next to the common slots. Only reaching the
+        // slot itself picks it.
+        let del_handle = (self.radial_numbers && target.is_some()).then(|| center - egui::vec2(move_side * reach, 0.0));
 
         let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let on_delete = del_handle.zip(pointer).is_some_and(|(h, p)| p.distance(h) <= RADIAL_DELETE_HIT);
         let in_center = pointer.is_none_or(|p| p.distance(center) <= RADIAL_CENTER);
         if self.radial_held && !in_center {
             self.radial_moved = true;
@@ -4265,11 +4239,18 @@ impl GeeqApp {
         let slot_angle = |i: usize| -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / n as f32;
         // Highlight by direction, like a pie: anywhere past the ✕ counts,
         // so a short flick toward a label is enough.
-        let highlight = pointer.filter(|_| !in_center && self.radial_move.is_none()).map(|p| {
+        // With an inner ring (the tags), a short flick picks a tag and a
+        // longer one an outer label.
+        let inner = self.radial_inner_items();
+        let slot_of = |p: egui::Pos2, count: usize| {
             let d = p - center;
             let turn = (d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-            (turn / std::f32::consts::TAU * n as f32).round() as usize % n
-        });
+            (turn / std::f32::consts::TAU * count as f32).round() as usize % count
+        };
+        let live = pointer.filter(|_| !in_center && self.radial_move.is_none() && !on_delete);
+        let in_inner = |p: egui::Pos2| !inner.is_empty() && p.distance(center) < RADIAL_INNER_SPLIT;
+        let inner_hl = live.filter(|p| in_inner(*p)).map(|p| slot_of(p, inner.len()));
+        let highlight = live.filter(|p| !in_inner(*p)).map(|p| slot_of(p, n));
 
         // The folder column of the Move picker: rows above the handle (a
         // level up) and below it (subfolders), as many as fit.
@@ -4343,8 +4324,16 @@ impl GeeqApp {
                     let angle = slot_angle(i);
                     let pos = center + RADIAL_RING * egui::vec2(angle.cos(), angle.sin());
                     let color = if *on { Color32::from_rgb(140, 195, 255) } else { Color32::WHITE };
-                    let size = if self.radial_numbers { 15.0 } else { 13.0 };
-                    label_at(pos, label.clone(), color, size, highlight == Some(i));
+                    label_at(pos, label.clone(), color, 13.0, highlight == Some(i));
+                }
+                if !inner.is_empty() {
+                    painter.circle_filled(center, RADIAL_INNER_SPLIT - 4.0, Color32::from_black_alpha(110));
+                    for (i, (_, label, on, _)) in inner.iter().enumerate() {
+                        let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / inner.len() as f32;
+                        let pos = center + RADIAL_INNER * egui::vec2(angle.cos(), angle.sin());
+                        let color = if *on { Color32::from_rgb(140, 195, 255) } else { Color32::WHITE };
+                        label_at(pos, label.clone(), color, 17.0, inner_hl == Some(i));
+                    }
                 }
 
                 if target.is_some() {
@@ -4368,6 +4357,12 @@ impl GeeqApp {
                     }
                     label_at(handle, "➜ Move…".to_string(), Color32::from_rgb(255, 210, 120), 14.0, matches!(move_pick, Some(None)));
                 }
+                if let Some(h) = del_handle {
+                    let from = center - egui::vec2(move_side * (RADIAL_RING + RADIAL_ITEM + 4.0), 0.0);
+                    let to = h + egui::vec2(move_side * 34.0, 0.0);
+                    painter.line_segment([from, to], egui::Stroke::new(2.0_f32, Color32::from_white_alpha(40)));
+                    label_at(h, "🗑 Delete".to_string(), Color32::from_rgb(255, 120, 110), 14.0, on_delete);
+                }
 
                 let fill = if in_center && pointer.is_some() { Color32::from_black_alpha(190) } else { Color32::from_black_alpha(120) };
                 painter.circle_filled(center, 16.0, fill);
@@ -4388,7 +4383,13 @@ impl GeeqApp {
                     painter.galley(rect.min, galley, Color32::WHITE);
                 }
                 // What the highlighted slot does, under (or above) the ring.
-                if let Some(hint) = highlight.map(|i| items[i].3.to_string()) {
+                let hint = match (inner_hl, highlight) {
+                    (Some(i), _) => Some(inner[i].3.to_string()),
+                    (None, Some(i)) => Some(items[i].3.to_string()),
+                    _ if on_delete => Some("Move this file to the trash (Undo or Ctrl+Z brings it back)".to_string()),
+                    _ => None,
+                };
+                if let Some(hint) = hint {
                     let below = center.y + outer + 24.0 < screen.bottom();
                     let (at, align) = if below {
                         (center + egui::vec2(0.0, outer + 4.0), egui::Align2::CENTER_TOP)
@@ -4406,6 +4407,7 @@ impl GeeqApp {
         let away = |p: egui::Pos2| {
             p.distance(center) > outer && (self.radial_move.is_none() || (p.x - handle.x).abs() > 160.0)
                 && (target.is_none() || p.distance(handle) > 60.0)
+                && del_handle.is_none_or(|h| p.distance(h) > 60.0)
         };
         let (sec_released, sec_pressed, prim_clicked, pressed_outside) = ctx.input(|i| {
             (
@@ -4420,11 +4422,13 @@ impl GeeqApp {
             Action(RadialAction),
             MoveTo(PathBuf),
             ChooseFolder,
+            Delete,
         }
         let pick = || match &move_pick {
             Some(Some(dir)) => Some(Pick::MoveTo(dir.clone())),
             Some(None) => Some(Pick::ChooseFolder),
-            None => highlight.map(|i| Pick::Action(items[i].0)),
+            None if on_delete => Some(Pick::Delete),
+            None => inner_hl.map(|i| inner[i].0).or(highlight.map(|i| items[i].0)).map(Pick::Action),
         };
         let mut chosen = None;
         let mut close = pressed_outside;
@@ -4458,6 +4462,12 @@ impl GeeqApp {
             Some(Pick::MoveTo(dir)) => {
                 if let Some(file) = target {
                     self.move_file_to_dir(ctx, file, dir);
+                }
+                close = true;
+            }
+            Some(Pick::Delete) => {
+                if let Some(file) = target.clone() {
+                    self.trash_file(ctx, file);
                 }
                 close = true;
             }
