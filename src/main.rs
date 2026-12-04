@@ -3741,19 +3741,19 @@ const RADIAL_MOVE_GAP: f32 = 80.0;
 const RADIAL_ROW: f32 = 22.0;
 
 /// File-list radial: three concentric zones around the center:
-/// - 0..FILE_RING_INNER: empty safe center (quick click toggles group 0)
-/// - FILE_RING_INNER..FILE_RING_OUTER: middle circle with numbered groups 0-9
+/// - 0..FILE_RING_INNER: compact safe center (quick click toggles group 0)
+/// - FILE_RING_INNER..FILE_RING_OUTER: tight middle circle with numbered groups 0-9
 /// - FILE_FAR_INNER..FILE_FAR_OUTER: far outer ring split Delete (left) | Move (right)
-const FILE_RING_INNER: f32 = 46.0;
-const FILE_TAG_RING: f32 = 88.0;
-const FILE_RING_OUTER: f32 = 122.0;
-const FILE_FAR_INNER: f32 = 130.0;
-const FILE_FAR_OUTER: f32 = 178.0;
+const FILE_RING_INNER: f32 = 16.0;
+const FILE_TAG_RING: f32 = 50.0;
+const FILE_RING_OUTER: f32 = 78.0;
+const FILE_FAR_INNER: f32 = 110.0;
+const FILE_FAR_OUTER: f32 = 154.0;
 /// Slight overshoot allowance past the drawn far ring while dragging.
-const FILE_FAR_HIT_OUTER: f32 = 212.0;
+const FILE_FAR_HIT_OUTER: f32 = 190.0;
 /// Pointer must move past this from press position before a hold counts as a
 /// drag (keeps quick clicks and clamped edge openings from misfiring).
-const RADIAL_DRAG_DEADZONE: f32 = 14.0;
+const RADIAL_DRAG_DEADZONE: f32 = 10.0;
 /// Minimum outward horizontal drag to arm a far-ring half when the menu had
 /// to clamp away from the press point and the pointer has not crossed center.
 const FAR_EDGE_MIN_DRAG: f32 = 18.0;
@@ -3908,9 +3908,9 @@ impl GeeqApp {
                 let on = file.as_ref().is_some_and(|f| list.contains(f));
                 let (label, hint) = if i == 0 {
                     let lbl = if list.is_empty() {
-                        "📋 0".to_string()
+                        "📋0".to_string()
                     } else {
-                        format!("📋 0\n({})", list.len())
+                        format!("📋0\n({})", list.len())
                     };
                     (lbl, "Group 0 (always loaded into clipboard) — toggle this file")
                 } else {
@@ -4611,7 +4611,7 @@ impl GeeqApp {
 
                 // Hazy ring behind the main/middle slots.
                 let ring_r = if file_mode { FILE_TAG_RING } else { RADIAL_RING };
-                let haze = if file_mode { 36.0 } else { RADIAL_ITEM + 14.0 };
+                let haze = if file_mode { 26.0 } else { RADIAL_ITEM + 14.0 };
                 let mut r = ring_r - haze;
                 while n > 0 && r <= ring_r + haze {
                     let t = 1.0 - ((r - ring_r).abs() / haze);
@@ -4758,13 +4758,15 @@ impl GeeqApp {
                 // Center badge: shows "0" during the quick-click window in file mode,
                 // then "✕" (safe neutral zone / cancel).
                 if in_quick_window {
-                    painter.circle_filled(center, 18.0, Color32::from_rgba_unmultiplied(35, 95, 130, 220));
-                    painter.circle_stroke(center, 18.0, egui::Stroke::new(1.5_f32, Color32::from_rgb(140, 210, 255)));
-                    painter.text(center, egui::Align2::CENTER_CENTER, "0", egui::FontId::proportional(15.0), Color32::WHITE);
+                    painter.circle_filled(center, 13.0, Color32::from_rgba_unmultiplied(35, 95, 130, 225));
+                    painter.circle_stroke(center, 13.0, egui::Stroke::new(1.5_f32, Color32::from_rgb(140, 210, 255)));
+                    painter.text(center, egui::Align2::CENTER_CENTER, "0", egui::FontId::proportional(13.0), Color32::WHITE);
                 } else {
+                    let badge_r = if file_mode { 12.0 } else { 16.0 };
+                    let font_sz = if file_mode { 12.0 } else { 15.0 };
                     let fill = if in_center && pointer.is_some() { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(160) };
-                    painter.circle_filled(center, 16.0, fill);
-                    painter.text(center, egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(15.0), Color32::WHITE);
+                    painter.circle_filled(center, badge_r, fill);
+                    painter.text(center, egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(font_sz), Color32::WHITE);
                 }
 
                 // In the Move picker, its hint goes along the top, clear of
@@ -5817,13 +5819,14 @@ mod radial_tests {
 
     #[test]
     fn clamped_stationary_click_never_triggers_delete() {
-        // Right-clicking a filename on the far left (x = 40) clamps the visual
-        // center rightward to x = 186, leaving press_pos visually inside the
-        // left Delete arc. Before real pointer travel, it must stay Center.
+        // Right-clicking a filename on the far left (x = 30) clamps the visual
+        // center rightward to x = 162, leaving press_pos visually inside the
+        // left Delete arc (110..154px left of center). Before real pointer travel,
+        // it must stay Center.
         let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1200.0, 800.0));
-        let press = egui::pos2(40.0, 400.0);
+        let press = egui::pos2(30.0, 400.0);
         let center = clamp_radial_center(press, screen, FILE_FAR_OUTER + 8.0);
-        assert_eq!(center, egui::pos2(186.0, 400.0));
+        assert_eq!(center, egui::pos2(162.0, 400.0));
         let entered = press.distance(center) <= FILE_RING_INNER;
         assert!(!entered);
 
@@ -5835,15 +5838,15 @@ mod radial_tests {
         );
 
         // Dragging RIGHT from the left edge toward the menu (still crossing
-        // the drawn Delete arc at x = 56) must NOT fire Delete either.
+        // the drawn Delete arc at x = 44) must NOT fire Delete either.
         assert_eq!(
-            file_radial_hit(center, egui::pos2(56.0, 400.0), true, press, true, entered),
+            file_radial_hit(center, egui::pos2(44.0, 400.0), true, press, true, entered),
             FileRadialHit::Center
         );
 
         // Deliberately dragging LEFT into the Delete arc does arm Delete.
         assert_eq!(
-            file_radial_hit(center, egui::pos2(18.0, 400.0), true, press, true, entered),
+            file_radial_hit(center, egui::pos2(10.0, 400.0), true, press, true, entered),
             FileRadialHit::Delete
         );
     }
@@ -5851,61 +5854,66 @@ mod radial_tests {
     #[test]
     fn three_concentric_zones_match_layout() {
         let center = egui::pos2(300.0, 400.0);
-        // Empty middle dead zone.
+        // Compact center dead zone (<= 16px).
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(-30.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(-12.0, 0.0), true, center, true, true),
             FileRadialHit::Center
         );
-        // Middle circle: numbered groups 0 (top) and 5 (bottom).
+        // Short ~20px flick immediately selects a numbered group (0 top, 5 bottom).
+        assert_eq!(
+            file_radial_hit(center, center + egui::vec2(0.0, -20.0), true, center, true, true),
+            FileRadialHit::Group(0)
+        );
+        assert_eq!(
+            file_radial_hit(center, center + egui::vec2(0.0, 20.0), true, center, true, true),
+            FileRadialHit::Group(5)
+        );
+        // Visual ring radius also hits numbered groups cleanly.
         assert_eq!(
             file_radial_hit(center, center + egui::vec2(0.0, -FILE_TAG_RING), true, center, true, true),
             FileRadialHit::Group(0)
         );
+        // Neutral moat between middle circle (78px) and far ring (110px).
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, FILE_TAG_RING), true, center, true, true),
-            FileRadialHit::Group(5)
-        );
-        // Neutral gap between middle circle and far ring.
-        assert_eq!(
-            file_radial_hit(center, center + egui::vec2(-126.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(-94.0, 0.0), true, center, true, true),
             FileRadialHit::Outside
         );
         // Far outer ring split: left = Delete, right = Move.
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(-154.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(-132.0, 0.0), true, center, true, true),
             FileRadialHit::Delete
         );
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(154.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(132.0, 0.0), true, center, true, true),
             FileRadialHit::Move
         );
         // Vertical 12/6 o'clock gap between Delete and Move stays neutral.
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, -154.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(0.0, -132.0), true, center, true, true),
             FileRadialHit::Outside
         );
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, 154.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(0.0, 132.0), true, center, true, true),
             FileRadialHit::Outside
         );
         // Way outside cancels.
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(-260.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(-230.0, 0.0), true, center, true, true),
             FileRadialHit::Outside
         );
     }
 
     #[test]
     fn open_menu_hover_hits_directly_without_hold_gate() {
-        let center = egui::pos2(186.0, 400.0);
-        let press = egui::pos2(40.0, 400.0);
+        let center = egui::pos2(162.0, 400.0);
+        let press = egui::pos2(30.0, 400.0);
         // When held is false (menu left open for left-clicking), hovering Delete works directly.
         assert_eq!(
-            file_radial_hit(center, egui::pos2(32.0, 400.0), false, press, false, false),
+            file_radial_hit(center, egui::pos2(30.0, 400.0), false, press, false, false),
             FileRadialHit::Delete
         );
         assert_eq!(
-            file_radial_hit(center, egui::pos2(340.0, 400.0), false, press, false, false),
+            file_radial_hit(center, egui::pos2(294.0, 400.0), false, press, false, false),
             FileRadialHit::Move
         );
     }
