@@ -16,15 +16,15 @@ mod kgallery;
 mod looks;
 mod rawpull;
 
-/// Number keys 1-9: groups 1-9, or looks while filter mode is on.
+/// Number keys 1-9: looks in filter mode; 1-4 toggle label groups 1-4 outside filter mode.
 const DIGIT_KEYS: [egui::Key; 9] = [
     egui::Key::Num1, egui::Key::Num2, egui::Key::Num3,
     egui::Key::Num4, egui::Key::Num5, egui::Key::Num6,
     egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
 ];
-/// Label groups 0-9: group 0 is always kept on the clipboard; groups 1-9
+/// Five label groups (0-4): group 0 is always kept on the clipboard; groups 1-4
 /// copy to the clipboard from the bottom bar.
-const TAG_COUNT: usize = 10;
+const TAG_COUNT: usize = 5;
 
 /// Messages from a running raw pull back to the UI thread.
 enum PullEvent {
@@ -3168,7 +3168,7 @@ impl eframe::App for GeeqApp {
                 {
                     self.toggle_tag(ctx, 0, path.clone());
                 }
-                for (i, key) in DIGIT_KEYS.iter().enumerate() {
+                for (i, key) in DIGIT_KEYS.iter().take(TAG_COUNT - 1).enumerate() {
                     if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, *key)) {
                         self.toggle_tag(ctx, i + 1, path.clone());
                     }
@@ -3543,7 +3543,7 @@ impl eframe::App for GeeqApp {
                                     let is_selected = self.selected_index == Some(idx);
                                     let resp = ui
                                         .selectable_label(is_selected, label)
-                                        .on_hover_text("Quick right-click: group 0 (clipboard) · Hold/drag: groups 0-9, far Delete | Move · Drag onto a folder to move")
+                                        .on_hover_text("Quick right-click: group 0 (clipboard) · Hold/drag: groups 0-4, far Delete | Move · Drag onto a folder to move")
                                         .interact(egui::Sense::click_and_drag());
                                     resp.dnd_set_drag_payload(DraggedFile(file.clone()));
                                     if resp.clicked() {
@@ -3691,7 +3691,7 @@ impl eframe::App for GeeqApp {
                     self.radial_press_pos = pos;
                     let outer = RADIAL_RING + RADIAL_ITEM + 8.0;
                     let clamped = clamp_radial_center(pos, ctx.screen_rect(), outer);
-                    self.radial_entered_center = pos.distance(clamped) <= RADIAL_CENTER;
+                    self.radial_entered_center = pos.distance(clamped) <= FILE_RING_INNER;
                     self.radial_quick_eligible = false;
                     self.radial_held = true;
                     self.radial_moved = false;
@@ -3717,7 +3717,6 @@ enum RadialAction {
     Filters,
     Slideshow,
     Rotate,
-    Clip,
     Pause,
     Folder,
     Up,
@@ -3726,31 +3725,30 @@ enum RadialAction {
     Player,
     Reader,
     Snaplite,
-    /// File-list wheel: put the file in numbered group N (0-9).
+    /// Inner number ring: put the file in numbered group N (0-4).
     Tag(usize),
 }
 
-/// Picture radial: distance from center to each slot, and each slot's radius.
-const RADIAL_RING: f32 = 112.0;
+/// Picture radial: distance from center to the outer (Files/Info/...) ring and each slot's radius.
+const RADIAL_RING: f32 = 116.0;
 const RADIAL_ITEM: f32 = 33.0;
-/// Pointer within this of the center highlights nothing (the ✕).
-const RADIAL_CENTER: f32 = 22.0;
 /// How far past the picture ring the far Move slot sits, and the row height of
 /// the Move folder column.
 const RADIAL_MOVE_GAP: f32 = 80.0;
 const RADIAL_ROW: f32 = 22.0;
 
-/// File-list radial: three concentric zones around the center:
-/// - 0..FILE_RING_INNER: compact safe center (quick click toggles group 0)
-/// - FILE_RING_INNER..FILE_RING_OUTER: tight middle circle with numbered groups 0-9
-/// - FILE_FAR_INNER..FILE_FAR_OUTER: far outer ring split Delete (left) | Move (right)
+/// Shared inner number ring (groups 0-4) and file-list far Delete | Move ring:
+/// - 0..FILE_RING_INNER: compact safe center (quick click in file list -> group 0)
+/// - FILE_RING_INNER..FILE_RING_OUTER: tight inner ring with numbered groups 0-4
+///   (used in both the file-list radial and inside the main image radial)
+/// - FILE_FAR_INNER..FILE_FAR_OUTER: file-list far ring split Delete (left) | Move (right)
 const FILE_RING_INNER: f32 = 16.0;
-const FILE_TAG_RING: f32 = 50.0;
-const FILE_RING_OUTER: f32 = 78.0;
-const FILE_FAR_INNER: f32 = 110.0;
-const FILE_FAR_OUTER: f32 = 154.0;
+const FILE_TAG_RING: f32 = 46.0;
+const FILE_RING_OUTER: f32 = 74.0;
+const FILE_FAR_INNER: f32 = 106.0;
+const FILE_FAR_OUTER: f32 = 150.0;
 /// Slight overshoot allowance past the drawn far ring while dragging.
-const FILE_FAR_HIT_OUTER: f32 = 190.0;
+const FILE_FAR_HIT_OUTER: f32 = 186.0;
 /// Pointer must move past this from press position before a hold counts as a
 /// drag (keeps quick clicks and clamped edge openings from misfiring).
 const RADIAL_DRAG_DEADZONE: f32 = 10.0;
@@ -3851,6 +3849,43 @@ fn file_radial_hit(
     FileRadialHit::Outside
 }
 
+/// Which zone of the main image radial the pointer currently targets:
+/// compact center (✕) -> inner numbered groups (0-4) -> outer Files/Info ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureRadialHit {
+    Center,
+    Group(usize),
+    Outer(usize),
+}
+
+fn picture_radial_hit(
+    center: egui::Pos2,
+    pointer: egui::Pos2,
+    held: bool,
+    moved: bool,
+    has_target: bool,
+    outer_count: usize,
+) -> PictureRadialHit {
+    if held && !moved {
+        return PictureRadialHit::Center;
+    }
+    let d = pointer - center;
+    let dist = d.length();
+    if dist <= FILE_RING_INNER {
+        return PictureRadialHit::Center;
+    }
+    let turn = (d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+    if has_target && dist <= FILE_RING_OUTER {
+        let group = (turn / std::f32::consts::TAU * TAG_COUNT as f32).round() as usize % TAG_COUNT;
+        return PictureRadialHit::Group(group);
+    }
+    if outer_count > 0 {
+        let slot = (turn / std::f32::consts::TAU * outer_count as f32).round() as usize % outer_count;
+        return PictureRadialHit::Outer(slot);
+    }
+    PictureRadialHit::Center
+}
+
 /// Paints a smooth curved annular band between radii `r_in` and `r_out`,
 /// spanning angles `a0..=a1` (radians, standard screen coordinates).
 fn paint_arc_band(
@@ -3898,32 +3933,38 @@ impl GeeqApp {
         self.close_radial();
     }
 
-    /// The radial menu's slots, clockwise from the top: action, label,
-    /// whether it's currently on, and a hover hint.
+    /// The five numbered group slots (0-4) shared by the file-list radial and
+    /// the main image radial's inner ring.
+    fn radial_tag_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
+        let file = self.radial_target();
+        let mut items = Vec::with_capacity(TAG_COUNT);
+        for (i, list) in self.tags.iter().enumerate() {
+            let on = file.as_ref().is_some_and(|f| list.contains(f));
+            let (label, hint) = if i == 0 {
+                let lbl = if list.is_empty() {
+                    "📋0".to_string()
+                } else {
+                    format!("📋0\n({})", list.len())
+                };
+                (lbl, "Group 0 (always loaded into clipboard) — toggle this file")
+            } else {
+                let lbl = if list.is_empty() {
+                    i.to_string()
+                } else {
+                    format!("{i}\n({})", list.len())
+                };
+                (lbl, "Toggle this file in this numbered group (copy from the bottom bar)")
+            };
+            items.push((RadialAction::Tag(i), label, on, hint));
+        }
+        items
+    }
+
+    /// The radial menu's main/outer slots, clockwise from the top: action,
+    /// label, whether it's currently on, and a hover hint.
     fn radial_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
         if self.radial_numbers {
-            let file = self.radial_target();
-            let mut items = Vec::with_capacity(TAG_COUNT);
-            for (i, list) in self.tags.iter().enumerate() {
-                let on = file.as_ref().is_some_and(|f| list.contains(f));
-                let (label, hint) = if i == 0 {
-                    let lbl = if list.is_empty() {
-                        "📋0".to_string()
-                    } else {
-                        format!("📋0\n({})", list.len())
-                    };
-                    (lbl, "Group 0 (always loaded into clipboard) — toggle this file")
-                } else {
-                    let lbl = if list.is_empty() {
-                        i.to_string()
-                    } else {
-                        format!("{i}\n({})", list.len())
-                    };
-                    (lbl, "Toggle this file in this numbered group (copy from the bottom bar)")
-                };
-                items.push((RadialAction::Tag(i), label, on, hint));
-            }
-            return items;
+            return self.radial_tag_items();
         }
         let video = if self.video_mode {
             "only"
@@ -3955,10 +3996,6 @@ impl GeeqApp {
             (RadialAction::Slideshow, "▶\nShow".to_string(), false, "Fullscreen slideshow (S)"),
             (RadialAction::Rotate, "⟳\nRotate".to_string(), self.rotation != 0, "Rotate 90° (display only)"),
         ];
-        if let Some(path) = &self.selected_file {
-            let on = self.tags[0].contains(path);
-            items.push((RadialAction::Clip, "📋\nGroup 0".to_string(), on, "Toggle this file in group 0 (always on clipboard) (0 or \\)"));
-        }
         if self.video.is_some() {
             items.push((RadialAction::Player, "🎞\nPlayer".to_string(), false, "Play this video in smplayer"));
         }
@@ -4040,11 +4077,6 @@ impl GeeqApp {
                 self.rotation = (self.rotation + 1) % 4;
                 self.record_activity();
                 return true;
-            }
-            RadialAction::Clip => {
-                if let Some(path) = self.radial_target() {
-                    self.toggle_tag(ctx, 0, path);
-                }
             }
             RadialAction::Player => self.open_with("smplayer", self.video.as_ref().map(|v| v.path.clone())),
             RadialAction::Reader => self.open_with("xdg-open", self.selected_file.clone()),
@@ -4463,7 +4495,7 @@ impl GeeqApp {
         });
         let now = ctx.input(|i| i.time);
         let elapsed = now - self.radial_opened_at;
-        let center_r = if file_mode { FILE_RING_INNER } else { RADIAL_CENTER };
+        let center_r = FILE_RING_INNER;
         let in_center = pointer.is_none_or(|p| p.distance(center) <= center_r);
 
         if self.radial_held {
@@ -4539,23 +4571,30 @@ impl GeeqApp {
 
         let items = self.radial_items();
         let n = items.len();
-        let slot_angle = |i: usize| -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / n as f32;
-        let highlight = if file_mode {
+        let inner_items = if !file_mode && target.is_some() {
+            self.radial_tag_items()
+        } else {
+            Vec::new()
+        };
+        let slot_angle = |i: usize, total: usize| -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / total as f32;
+        let (highlight, inner_highlight) = if file_mode {
             if self.radial_move.is_some() {
-                None
+                (None, None)
             } else if let Some(FileRadialHit::Group(g)) = file_hit {
-                Some(g)
+                (Some(g), None)
             } else {
-                None
+                (None, None)
+            }
+        } else if self.radial_move.is_some() {
+            (None, None)
+        } else if let Some(p) = pointer {
+            match picture_radial_hit(center, p, self.radial_held, self.radial_moved, !inner_items.is_empty(), n) {
+                PictureRadialHit::Center => (None, None),
+                PictureRadialHit::Group(g) => (None, Some(g)),
+                PictureRadialHit::Outer(i) => (Some(i), None),
             }
         } else {
-            pointer
-                .filter(|_| n > 0 && !in_center && self.radial_move.is_none() && (!self.radial_held || self.radial_moved))
-                .map(|p| {
-                    let d = p - center;
-                    let turn = (d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-                    (turn / std::f32::consts::TAU * n as f32).round() as usize % n
-                })
+            (None, None)
         };
 
         // The folder column of the Move picker: rows above the handle (a
@@ -4609,15 +4648,26 @@ impl GeeqApp {
                 ui.allocate_exact_size(screen.size(), egui::Sense::hover());
                 let painter = ui.painter();
 
-                // Hazy ring behind the main/middle slots.
+                // Hazy ring behind the main/outer slots.
                 let ring_r = if file_mode { FILE_TAG_RING } else { RADIAL_RING };
-                let haze = if file_mode { 26.0 } else { RADIAL_ITEM + 14.0 };
+                let haze = if file_mode { 24.0 } else { 34.0 };
                 let mut r = ring_r - haze;
                 while n > 0 && r <= ring_r + haze {
                     let t = 1.0 - ((r - ring_r).abs() / haze);
                     let alpha = (165.0 * t * t) as u8;
                     painter.circle_stroke(center, r, egui::Stroke::new(2.5_f32, Color32::from_black_alpha(alpha)));
                     r += 2.0;
+                }
+                // Inner hazy ring for the 0-4 number ring inside the main image radial.
+                if !inner_items.is_empty() {
+                    let inner_haze = 24.0;
+                    let mut r = FILE_TAG_RING - inner_haze;
+                    while r <= FILE_TAG_RING + inner_haze {
+                        let t = 1.0 - ((r - FILE_TAG_RING).abs() / inner_haze);
+                        let alpha = (165.0 * t * t) as u8;
+                        painter.circle_stroke(center, r, egui::Stroke::new(2.5_f32, Color32::from_black_alpha(alpha)));
+                        r += 2.0;
+                    }
                 }
 
                 let label_at = |pos: egui::Pos2, text: String, color: Color32, size: f32, lit: bool| {
@@ -4635,8 +4685,8 @@ impl GeeqApp {
                     painter.galley(text_rect.min, galley, color);
                 };
 
-                if file_mode {
-                    // Clear boundary of the empty center dead zone and the middle ring.
+                if file_mode || !inner_items.is_empty() {
+                    // Clear boundary of the compact center and the 0-4 number ring.
                     painter.circle_stroke(
                         center,
                         FILE_RING_INNER,
@@ -4645,12 +4695,12 @@ impl GeeqApp {
                     painter.circle_stroke(
                         center,
                         FILE_RING_OUTER,
-                        egui::Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
+                        egui::Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
                     );
                 }
 
                 for (i, (_, label, on, _)) in items.iter().enumerate() {
-                    let angle = slot_angle(i);
+                    let angle = slot_angle(i, n);
                     let pos = center + ring_r * egui::vec2(angle.cos(), angle.sin());
                     let color = if *on {
                         Color32::from_rgb(140, 205, 255)
@@ -4660,6 +4710,19 @@ impl GeeqApp {
                         Color32::WHITE
                     };
                     label_at(pos, label.clone(), color, 13.0, highlight == Some(i));
+                }
+
+                for (i, (_, label, on, _)) in inner_items.iter().enumerate() {
+                    let angle = slot_angle(i, inner_items.len());
+                    let pos = center + FILE_TAG_RING * egui::vec2(angle.cos(), angle.sin());
+                    let color = if *on {
+                        Color32::from_rgb(140, 205, 255)
+                    } else if i == 0 {
+                        Color32::from_rgb(200, 235, 255)
+                    } else {
+                        Color32::WHITE
+                    };
+                    label_at(pos, label.clone(), color, 13.0, inner_highlight == Some(i));
                 }
 
                 // File-list FAR ring: Delete (left arc) | Move (right arc).
@@ -4762,11 +4825,9 @@ impl GeeqApp {
                     painter.circle_stroke(center, 13.0, egui::Stroke::new(1.5_f32, Color32::from_rgb(140, 210, 255)));
                     painter.text(center, egui::Align2::CENTER_CENTER, "0", egui::FontId::proportional(13.0), Color32::WHITE);
                 } else {
-                    let badge_r = if file_mode { 12.0 } else { 16.0 };
-                    let font_sz = if file_mode { 12.0 } else { 15.0 };
                     let fill = if in_center && pointer.is_some() { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(160) };
-                    painter.circle_filled(center, badge_r, fill);
-                    painter.text(center, egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(font_sz), Color32::WHITE);
+                    painter.circle_filled(center, 12.0, fill);
+                    painter.text(center, egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), Color32::WHITE);
                 }
 
                 // In the Move picker, its hint goes along the top, clear of
@@ -4785,16 +4846,17 @@ impl GeeqApp {
                 }
 
                 // What the highlighted slot does, under (or above) the ring.
-                let hint = match highlight {
-                    Some(i) => Some(items[i].3.to_string()),
-                    None if on_delete => Some("Move this file to the trash (asks first; Undo or Ctrl+Z brings it back)".to_string()),
-                    None if in_quick_window => {
-                        Some("Quick click: group 0 (clipboard) · Drag out: groups 0-9 · Far ring: Delete | Move".to_string())
+                let hint = match (inner_highlight, highlight) {
+                    (Some(i), _) => Some(inner_items[i].3.to_string()),
+                    (_, Some(i)) => Some(items[i].3.to_string()),
+                    (None, None) if on_delete => Some("Move this file to the trash (asks first; Undo or Ctrl+Z brings it back)".to_string()),
+                    (None, None) if in_quick_window => {
+                        Some("Quick click: group 0 (clipboard) · Drag out: groups 0-4 · Far ring: Delete | Move".to_string())
                     }
-                    None if file_mode && self.radial_move.is_none() => {
-                        Some("Middle ring: groups 0-9 · Far ring: Delete (left) | Move (right)".to_string())
+                    (None, None) if file_mode && self.radial_move.is_none() => {
+                        Some("Inner ring: groups 0-4 · Far ring: Delete (left) | Move (right)".to_string())
                     }
-                    None => None,
+                    (None, None) => None,
                 };
                 if let Some(hint) = hint {
                     let below = center.y + outer + 24.0 < screen.bottom();
@@ -4839,7 +4901,9 @@ impl GeeqApp {
             Some(Some(dir)) => Some(Pick::MoveTo(dir.clone())),
             Some(None) => Some(Pick::ChooseFolder),
             None if on_delete => Some(Pick::Delete),
-            None => highlight.map(|i| Pick::Action(items[i].0)),
+            None => inner_highlight
+                .map(|i| Pick::Action(inner_items[i].0))
+                .or_else(|| highlight.map(|i| Pick::Action(items[i].0))),
         };
         let mut chosen = None;
         let mut close = !self.radial_held && pressed_outside;
@@ -5820,13 +5884,13 @@ mod radial_tests {
     #[test]
     fn clamped_stationary_click_never_triggers_delete() {
         // Right-clicking a filename on the far left (x = 30) clamps the visual
-        // center rightward to x = 162, leaving press_pos visually inside the
-        // left Delete arc (110..154px left of center). Before real pointer travel,
+        // center rightward to x = 158, leaving press_pos visually inside the
+        // left Delete arc (106..150px left of center). Before real pointer travel,
         // it must stay Center.
         let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1200.0, 800.0));
         let press = egui::pos2(30.0, 400.0);
         let center = clamp_radial_center(press, screen, FILE_FAR_OUTER + 8.0);
-        assert_eq!(center, egui::pos2(162.0, 400.0));
+        assert_eq!(center, egui::pos2(158.0, 400.0));
         let entered = press.distance(center) <= FILE_RING_INNER;
         assert!(!entered);
 
@@ -5859,41 +5923,43 @@ mod radial_tests {
             file_radial_hit(center, center + egui::vec2(-12.0, 0.0), true, center, true, true),
             FileRadialHit::Center
         );
-        // Short ~20px flick immediately selects a numbered group (0 top, 5 bottom).
+        // Short ~20px flick immediately selects a numbered group (5 groups 0-4, 72 deg apart).
         assert_eq!(
             file_radial_hit(center, center + egui::vec2(0.0, -20.0), true, center, true, true),
             FileRadialHit::Group(0)
         );
+        // 72 deg clockwise from top (-18 deg): group 1; 216 deg (+126 deg): group 3.
+        let a1 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * 1.0 / 5.0;
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, 20.0), true, center, true, true),
-            FileRadialHit::Group(5)
+            file_radial_hit(center, center + 20.0 * egui::vec2(a1.cos(), a1.sin()), true, center, true, true),
+            FileRadialHit::Group(1)
         );
-        // Visual ring radius also hits numbered groups cleanly.
+        let a3 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * 3.0 / 5.0;
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, -FILE_TAG_RING), true, center, true, true),
-            FileRadialHit::Group(0)
+            file_radial_hit(center, center + FILE_TAG_RING * egui::vec2(a3.cos(), a3.sin()), true, center, true, true),
+            FileRadialHit::Group(3)
         );
-        // Neutral moat between middle circle (78px) and far ring (110px).
+        // Neutral moat between number ring (74px) and far ring (106px).
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(-94.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(-90.0, 0.0), true, center, true, true),
             FileRadialHit::Outside
         );
         // Far outer ring split: left = Delete, right = Move.
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(-132.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(-128.0, 0.0), true, center, true, true),
             FileRadialHit::Delete
         );
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(132.0, 0.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(128.0, 0.0), true, center, true, true),
             FileRadialHit::Move
         );
         // Vertical 12/6 o'clock gap between Delete and Move stays neutral.
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, -132.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(0.0, -128.0), true, center, true, true),
             FileRadialHit::Outside
         );
         assert_eq!(
-            file_radial_hit(center, center + egui::vec2(0.0, 132.0), true, center, true, true),
+            file_radial_hit(center, center + egui::vec2(0.0, 128.0), true, center, true, true),
             FileRadialHit::Outside
         );
         // Way outside cancels.
@@ -5905,7 +5971,7 @@ mod radial_tests {
 
     #[test]
     fn open_menu_hover_hits_directly_without_hold_gate() {
-        let center = egui::pos2(162.0, 400.0);
+        let center = egui::pos2(158.0, 400.0);
         let press = egui::pos2(30.0, 400.0);
         // When held is false (menu left open for left-clicking), hovering Delete works directly.
         assert_eq!(
@@ -5913,22 +5979,52 @@ mod radial_tests {
             FileRadialHit::Delete
         );
         assert_eq!(
-            file_radial_hit(center, egui::pos2(294.0, 400.0), false, press, false, false),
+            file_radial_hit(center, egui::pos2(286.0, 400.0), false, press, false, false),
             FileRadialHit::Move
         );
     }
 
     #[test]
-    fn tag_marks_include_group_zero_through_nine() {
+    fn picture_radial_has_inner_number_ring_inside_outer_ring() {
+        let center = egui::pos2(500.0, 400.0);
+        // Center stays neutral.
+        assert_eq!(
+            picture_radial_hit(center, center + egui::vec2(0.0, -10.0), true, true, true, 12),
+            PictureRadialHit::Center
+        );
+        // Inner ring (16..74px) selects numbered groups 0-4 when a file is open.
+        assert_eq!(
+            picture_radial_hit(center, center + egui::vec2(0.0, -FILE_TAG_RING), true, true, true, 12),
+            PictureRadialHit::Group(0)
+        );
+        let a2 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * 2.0 / 5.0;
+        assert_eq!(
+            picture_radial_hit(center, center + 30.0 * egui::vec2(a2.cos(), a2.sin()), true, true, true, 12),
+            PictureRadialHit::Group(2)
+        );
+        // Outer ring (> 74px) selects the Files/Info/... actions.
+        assert_eq!(
+            picture_radial_hit(center, center + egui::vec2(0.0, -RADIAL_RING), true, true, true, 12),
+            PictureRadialHit::Outer(0)
+        );
+        // With no file open, inner distances go straight to the outer menu ring.
+        assert_eq!(
+            picture_radial_hit(center, center + egui::vec2(0.0, -FILE_TAG_RING), true, true, false, 12),
+            PictureRadialHit::Outer(0)
+        );
+    }
+
+    #[test]
+    fn tag_marks_include_group_zero_through_four() {
         let mut tags: [Vec<PathBuf>; TAG_COUNT] = Default::default();
         let a = PathBuf::from("/tmp/a.jpg");
         let b = PathBuf::from("/tmp/b.jpg");
         tags[0].push(a.clone());
         tags[3].push(a.clone());
-        tags[9].push(b.clone());
+        tags[4].push(b.clone());
         let marks = format_tag_marks(&tags);
         assert_eq!(marks.get(&a).map(String::as_str), Some("[0,3]"));
-        assert_eq!(marks.get(&b).map(String::as_str), Some("[9]"));
+        assert_eq!(marks.get(&b).map(String::as_str), Some("[4]"));
     }
 }
 
