@@ -3206,7 +3206,7 @@ impl eframe::App for GeeqApp {
                     .interactable(false)
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(format!("➜ {name}"));
+                            ui.label(format!("➡ {name}"));
                         });
                     });
             }
@@ -4323,7 +4323,7 @@ impl GeeqApp {
                                     action = Some((i, TagAction::Pull));
                                 }
                                 if ui
-                                    .small_button("✕")
+                                    .small_button("×")
                                     .on_hover_text(if i == 0 {
                                         "Clear group 0 (and clipboard)"
                                     } else {
@@ -4343,7 +4343,7 @@ impl GeeqApp {
                     if !self.tag_status.is_empty() {
                         ui.separator();
                         ui.label(egui::RichText::new(&self.tag_status).small());
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("×").clicked() {
                             action = Some((0, TagAction::Dismiss));
                         }
                     }
@@ -4382,7 +4382,7 @@ impl GeeqApp {
                         if self.undo.is_some() && ui.button("Undo (Ctrl+Z)").clicked() {
                             undo = true;
                         }
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("×").clicked() {
                             dismiss = true;
                         }
                     });
@@ -4773,7 +4773,7 @@ impl GeeqApp {
                     if self.radial_move.is_none() {
                         label_at(
                             center + egui::vec2(far_mid, 0.0),
-                            "➜\nMove".to_string(),
+                            "➡\nMove".to_string(),
                             Color32::WHITE,
                             13.0,
                             false,
@@ -4815,7 +4815,7 @@ impl GeeqApp {
                             label_at(handle + egui::vec2(0.0, *off), label.clone(), color, 13.0, lit);
                         }
                     }
-                    label_at(handle, "➜ Move…".to_string(), Color32::from_rgb(255, 210, 120), 14.0, matches!(move_pick, Some(None)));
+                    label_at(handle, "➡ Move…".to_string(), Color32::from_rgb(255, 210, 120), 14.0, matches!(move_pick, Some(None)));
                 }
 
                 // Center badge: shows "0" during the quick-click window in file mode,
@@ -4827,7 +4827,7 @@ impl GeeqApp {
                 } else {
                     let fill = if in_center && pointer.is_some() { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(160) };
                     painter.circle_filled(center, 12.0, fill);
-                    painter.text(center, egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), Color32::WHITE);
+                    painter.text(center, egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(14.0), Color32::WHITE);
                 }
 
                 // In the Move picker, its hint goes along the top, clear of
