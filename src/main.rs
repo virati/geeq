@@ -778,6 +778,16 @@ const WHEEL_STEP: f32 = 10.0;
 /// display, since a texture past the GPU's limit silently renders nothing.
 const DISPLAY_MAX_SIDE: u32 = 8192;
 
+/// Remembers which spot on the image was under the mouse when a Ctrl+scroll
+/// zoom started, so multi-frame smooth zooming stays locked onto that spot
+/// even while crossing from letterboxed (< viewport) to scrollable (> viewport).
+struct ZoomAnchor {
+    pointer: egui::Pos2,
+    fraction: egui::Vec2,
+    avail: egui::Vec2,
+    rotation: u8,
+}
+
 struct GeeqApp {
     /// Drags files out to other apps (Wayland only; `None` elsewhere).
     drag_out: Option<dragout::DragOut>,
@@ -812,6 +822,13 @@ struct GeeqApp {
     /// Scroll the image pane back to its origin on the next frame (set
     /// whenever a new image loads, so it never opens scrolled off-screen).
     image_scroll_reset: bool,
+    /// The `ScrollArea`'s real offset from the last frame (`output.state.offset`).
+    image_scroll_offset: egui::Vec2,
+    /// The `ScrollArea`'s real persistent `Id` (`output.id`), used to cancel
+    /// lingering drag momentum when zooming.
+    image_scroll_id: Option<egui::Id>,
+    /// Locked cursor target during a stationary Ctrl+scroll zoom gesture.
+    zoom_anchor: Option<ZoomAnchor>,
     /// Mouse-wheel travel over the image not yet turned into a photo step,
     /// so trackpads (many small deltas) and wheels (one big one) both work.
     wheel_accum: f32,
@@ -1036,6 +1053,9 @@ impl GeeqApp {
             show_info_panel: photo,
             zoom: 1.0,
             image_scroll_reset: true,
+            image_scroll_offset: egui::Vec2::ZERO,
+            image_scroll_id: None,
+            zoom_anchor: None,
             wheel_accum: 0.0,
             rotation: 0,
             tags: Default::default(),
@@ -1744,6 +1764,8 @@ impl GeeqApp {
         self.error = None;
         self.zoom = 1.0;
         self.image_scroll_reset = true;
+        self.image_scroll_offset = egui::Vec2::ZERO;
+        self.zoom_anchor = None;
         self.rotation = 0;
         self.video = None;
         self.pdf_height = PDF_PREVIEW_HEIGHT;
@@ -2613,7 +2635,7 @@ impl GeeqApp {
         ui.input(|i| {
             for event in &i.events {
                 if let egui::Event::MouseWheel { unit, delta, modifiers } = event {
-                    if modifiers.command || delta.y == 0.0 {
+                    if modifiers.command || modifiers.ctrl || delta.y == 0.0 {
                         continue;
                     }
                     match unit {
@@ -5055,13 +5077,11 @@ impl GeeqApp {
                     };
 
                     // The scroll wheel over the image steps through the
-                    // folder's photos; Ctrl+wheel (or a pinch) zooms. '+'/'-'
-                    // zoom regardless of which pane has focus. Zooming keeps
-                    // whatever content point is currently at the viewport's
-                    // center still centered afterwards, by adjusting the
-                    // scroll offset to compensate rather than always growing
-                    // from a corner.
+                    // folder's photos; Ctrl+wheel (or a pinch) zooms into the
+                    // spot under the mouse cursor. '+'/'-' zoom around the
+                    // viewport center regardless of which pane has focus.
                     let hovering = ui.rect_contains_pointer(image_rect);
+                    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
                     let zoom_factor = if hovering { ui.input(|i| i.zoom_delta()) } else { 1.0 };
                     let zoom_in = ui.input(|i| {
                         i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)
@@ -5069,8 +5089,9 @@ impl GeeqApp {
                     let zoom_out = ui.input(|i| i.key_pressed(egui::Key::Minus));
                     let zoom_reset = hovering && ui.input(|i| i.key_pressed(egui::Key::Num0));
 
+                    let wheel_zoom = (zoom_factor - 1.0).abs() > f32::EPSILON;
                     let mut new_zoom = self.zoom;
-                    if zoom_factor != 1.0 {
+                    if wheel_zoom {
                         new_zoom *= zoom_factor.clamp(0.5, 2.0);
                     }
                     if zoom_in {
@@ -5084,23 +5105,63 @@ impl GeeqApp {
                     }
                     new_zoom = new_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
 
+                    let mut pending_scroll_offset = None;
                     if (new_zoom - self.zoom).abs() > f32::EPSILON {
-                        let scroll_id = ui.make_persistent_id("image_scroll");
                         let old_draw_size = egui::vec2(fit_w, fit_h) * fit_scale * self.zoom;
-                        let old_offset = egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
-                            .map(|s| s.offset)
-                            .unwrap_or(egui::Vec2::ZERO);
-                        let fraction = zoom_center_fraction(old_offset, avail, old_draw_size);
+                        let old_offset = if self.image_scroll_reset {
+                            egui::Vec2::ZERO
+                        } else {
+                            self.image_scroll_offset
+                        };
+                        let (anchor, fraction) = if wheel_zoom {
+                            if let Some(pos) = pointer_pos {
+                                let anchor = (pos - image_rect.min).clamp(egui::Vec2::ZERO, avail);
+                                let locked = self.zoom_anchor.as_ref().filter(|z| {
+                                    z.pointer.distance(pos) <= 1.0
+                                        && (z.avail - avail).length() <= 1.0
+                                        && z.rotation == self.rotation
+                                });
+                                let frac = match locked {
+                                    Some(z) => z.fraction,
+                                    None => {
+                                        let f = zoom_point_fraction(old_offset, anchor, avail, old_draw_size);
+                                        self.zoom_anchor = Some(ZoomAnchor {
+                                            pointer: pos,
+                                            fraction: f,
+                                            avail,
+                                            rotation: self.rotation,
+                                        });
+                                        f
+                                    }
+                                };
+                                (anchor, frac)
+                            } else {
+                                self.zoom_anchor = None;
+                                let anchor = avail * 0.5;
+                                (anchor, zoom_point_fraction(old_offset, anchor, avail, old_draw_size))
+                            }
+                        } else {
+                            self.zoom_anchor = None;
+                            let anchor = avail * 0.5;
+                            (anchor, zoom_point_fraction(old_offset, anchor, avail, old_draw_size))
+                        };
 
                         self.zoom = new_zoom;
 
                         let new_draw_size = egui::vec2(fit_w, fit_h) * fit_scale * new_zoom;
-                        let new_offset = zoom_offset_for_fraction(fraction, avail, new_draw_size);
-                        let mut state =
-                            egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
-                                .unwrap_or_default();
-                        state.offset = new_offset;
-                        state.store(ui.ctx(), scroll_id);
+                        let new_offset = zoom_offset_for_point(fraction, anchor, avail, new_draw_size);
+                        pending_scroll_offset = Some(new_offset);
+                        self.image_scroll_reset = false;
+                        // Cancel any leftover kinetic drag momentum so it doesn't drift off the cursor.
+                        if let Some(scroll_id) = self.image_scroll_id {
+                            if egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
+                                .is_some_and(|s| s.velocity() != egui::Vec2::ZERO)
+                            {
+                                let mut state = egui::containers::scroll_area::State::default();
+                                state.offset = new_offset;
+                                state.store(ui.ctx(), scroll_id);
+                            }
+                        }
                     }
 
                     let scale = fit_scale * self.zoom;
@@ -5125,8 +5186,7 @@ impl GeeqApp {
                     // Always go through the same ScrollArea, even when the
                     // image comfortably fits (no scrollbars appear then) -
                     // keeping one rendering path means offset (0,0) always
-                    // means "centered", which is what the zoom-centering
-                    // math above assumes.
+                    // means "centered", which is what the zoom math assumes.
                     // The wheel is reserved for photo stepping, so the image
                     // pans only by dragging or the scroll bars.
                     let mut area = egui::ScrollArea::both()
@@ -5137,10 +5197,12 @@ impl GeeqApp {
                             drag: self.drag_pans(ctx),
                             ..Default::default()
                         });
-                    if std::mem::take(&mut self.image_scroll_reset) {
+                    if let Some(offset) = pending_scroll_offset {
+                        area = area.scroll_offset(offset);
+                    } else if std::mem::take(&mut self.image_scroll_reset) {
                         area = area.scroll_offset(egui::Vec2::ZERO);
                     }
-                    area.show(ui, |ui| {
+                    let output = area.show(ui, |ui| {
                         // Reserve max(picture, viewport) from the scroll
                         // origin and center the picture inside it by hand.
                         // A centered layout would centre an over-wide
@@ -5148,12 +5210,19 @@ impl GeeqApp {
                         // the overflow left of the origin where no scroll
                         // offset can reach it ("can't move left" when
                         // zoomed). This also matches the padding assumed by
-                        // `zoom_center_fraction`.
+                        // `zoom_point_fraction`.
                         let region = egui::vec2(screen_size.x.max(avail.x), screen_size.y.max(avail.y));
                         let (region_rect, _) = ui.allocate_exact_size(region, egui::Sense::hover());
                         let picture_rect = egui::Rect::from_center_size(region_rect.center(), alloc_size);
                         ui.scope_builder(egui::UiBuilder::new().max_rect(picture_rect), add_image);
                     });
+                    self.image_scroll_id = Some(output.id);
+                    if pending_scroll_offset.is_none()
+                        && (output.state.offset - self.image_scroll_offset).length() > 0.5
+                    {
+                        self.zoom_anchor = None;
+                    }
+                    self.image_scroll_offset = output.state.offset;
 
                     if let Some(exif) = &loaded.exif {
                         draw_radial_overlay(ui, image_rect.min, &exif.radial);
@@ -5282,32 +5351,42 @@ impl GeeqApp {
     }
 }
 
-/// Where, as a 0..1 fraction of the image itself, the viewport's center
-/// currently is. Used to keep that same point centered when zoom changes.
+/// Where, as a 0..1 fraction of the image itself, the point at `anchor`
+/// (relative to the viewport's top-left corner) currently lands.
 ///
-/// The image sits centered inside a `max(draw_size, avail)`-sized region
-/// (see `zoom_offset_for_fraction` / the `set_min_size` in the render code),
-/// so on an axis where the image is smaller than the viewport there's
-/// padding to account for, not just a raw scroll offset - otherwise the
-/// fraction comes out wrong on that axis and zooming visibly drifts toward
-/// a corner instead of staying centered.
-fn zoom_center_fraction(offset: egui::Vec2, avail: egui::Vec2, draw_size: egui::Vec2) -> egui::Vec2 {
+/// The image sits centered inside a `max(draw_size, avail)`-sized region, so
+/// on an axis where the image is smaller than the viewport there is padding
+/// `(avail - draw_size) / 2` to account for - otherwise zooming visibly drifts
+/// toward a corner instead of staying pinned to the spot under the cursor.
+fn zoom_point_fraction(
+    offset: egui::Vec2,
+    anchor: egui::Vec2,
+    avail: egui::Vec2,
+    draw_size: egui::Vec2,
+) -> egui::Vec2 {
     let content_size = egui::vec2(draw_size.x.max(avail.x), draw_size.y.max(avail.y));
     let pad = (content_size - draw_size) * 0.5;
-    let raw = offset + avail * 0.5 - pad;
+    let raw = offset + anchor - pad;
     egui::vec2(
-        if draw_size.x > 0.0 { raw.x / draw_size.x } else { 0.5 },
-        if draw_size.y > 0.0 { raw.y / draw_size.y } else { 0.5 },
+        if draw_size.x > 0.0 { (raw.x / draw_size.x).clamp(0.0, 1.0) } else { 0.5 },
+        if draw_size.y > 0.0 { (raw.y / draw_size.y).clamp(0.0, 1.0) } else { 0.5 },
     )
 }
 
-/// Inverse of `zoom_center_fraction`: the scroll offset that puts the given
-/// fraction of the image back at the viewport's center.
-fn zoom_offset_for_fraction(fraction: egui::Vec2, avail: egui::Vec2, draw_size: egui::Vec2) -> egui::Vec2 {
+/// Inverse of `zoom_point_fraction`: the scroll offset that puts image
+/// `fraction` back at `anchor` (relative to the viewport's top-left corner),
+/// clamped to `[0, max(draw_size - avail, 0)]`.
+fn zoom_offset_for_point(
+    fraction: egui::Vec2,
+    anchor: egui::Vec2,
+    avail: egui::Vec2,
+    draw_size: egui::Vec2,
+) -> egui::Vec2 {
     let content_size = egui::vec2(draw_size.x.max(avail.x), draw_size.y.max(avail.y));
     let pad = (content_size - draw_size) * 0.5;
-    let raw = fraction * draw_size + pad - avail * 0.5;
-    egui::vec2(raw.x.max(0.0), raw.y.max(0.0))
+    let max_offset = (content_size - avail).max(egui::Vec2::ZERO);
+    let raw = fraction * draw_size + pad - anchor;
+    egui::vec2(raw.x.clamp(0.0, max_offset.x), raw.y.clamp(0.0, max_offset.y))
 }
 
 /// Log-scale normalize: camera settings (shutter speed, ISO, focal length,
@@ -5842,5 +5921,163 @@ mod radial_tests {
         let marks = format_tag_marks(&tags);
         assert_eq!(marks.get(&a).map(String::as_str), Some("[0,3]"));
         assert_eq!(marks.get(&b).map(String::as_str), Some("[9]"));
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    fn screen_pos_in_view(
+        fraction: egui::Vec2,
+        offset: egui::Vec2,
+        avail: egui::Vec2,
+        draw_size: egui::Vec2,
+    ) -> egui::Vec2 {
+        let content_size = egui::vec2(draw_size.x.max(avail.x), draw_size.y.max(avail.y));
+        let pad = (content_size - draw_size) * 0.5;
+        pad + fraction * draw_size - offset
+    }
+
+    #[test]
+    fn cursor_zoom_pins_spot_under_mouse() {
+        let avail = egui::vec2(1200.0, 800.0);
+        let base = egui::vec2(1200.0, 800.0);
+        let cursor = egui::vec2(200.0, 150.0);
+
+        let mut zoom = 1.0_f32;
+        let mut offset = egui::Vec2::ZERO;
+        let target_frac = zoom_point_fraction(offset, cursor, avail, base * zoom);
+        assert!((target_frac.x - 200.0 / 1200.0).abs() < 1e-5);
+        assert!((target_frac.y - 150.0 / 800.0).abs() < 1e-5);
+
+        for next_zoom in [1.25_f32, 2.0, 3.5, 5.0, 2.5, 1.2] {
+            let frac = zoom_point_fraction(offset, cursor, avail, base * zoom);
+            zoom = next_zoom;
+            offset = zoom_offset_for_point(frac, cursor, avail, base * zoom);
+            let landed = screen_pos_in_view(target_frac, offset, avail, base * zoom);
+            assert!(
+                (landed - cursor).length() < 1e-3,
+                "at zoom {zoom}, target pixel landed at {landed:?} instead of cursor {cursor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_zoom_letterboxed_portrait_stays_locked_to_initial_spot() {
+        // Portrait 600x800 inside 1000x800 viewport (200px black pillarbox each side).
+        let avail = egui::vec2(1000.0, 800.0);
+        let base = egui::vec2(600.0, 800.0);
+        // Point near the right edge of the photo: x = 200 + 0.9 * 600 = 740, y = 200.
+        let cursor = egui::vec2(740.0, 200.0);
+        let locked_frac = zoom_point_fraction(egui::Vec2::ZERO, cursor, avail, base);
+        assert!((locked_frac.x - 0.9).abs() < 1e-5);
+        assert!((locked_frac.y - 0.25).abs() < 1e-5);
+
+        // At 1.5x, Y already pins to 200. At 4.0x (width 2400), only 240px of image remains
+        // to the right of 0.9 while the cursor is 260px from the viewport's right edge, so X
+        // clamps cleanly flush against the right edge (x = 760). At 5.0x (width 3000), both
+        // X and Y pin exactly under (740, 200).
+        let off_15 = zoom_offset_for_point(locked_frac, cursor, avail, base * 1.5);
+        let landed_15 = screen_pos_in_view(locked_frac, off_15, avail, base * 1.5);
+        assert!((landed_15.y - cursor.y).abs() < 1e-3);
+
+        let off_40 = zoom_offset_for_point(locked_frac, cursor, avail, base * 4.0);
+        let landed_40 = screen_pos_in_view(locked_frac, off_40, avail, base * 4.0);
+        assert!((landed_40 - egui::vec2(760.0, 200.0)).length() < 1e-3);
+
+        let off_50 = zoom_offset_for_point(locked_frac, cursor, avail, base * 5.0);
+        let landed_50 = screen_pos_in_view(locked_frac, off_50, avail, base * 5.0);
+        assert!(
+            (landed_50 - cursor).length() < 1e-3,
+            "at 5x, portrait spot landed at {landed_50:?} instead of {cursor:?}"
+        );
+    }
+
+    #[test]
+    fn headless_egui_ctrl_scroll_updates_real_scroll_area_at_cursor() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        // Cursor sits in the upper-right of the central pane (past a 280px left panel).
+        let pointer = egui::pos2(950.0, 180.0);
+        let mut zoom = 1.0_f32;
+        let mut scroll_offset = egui::Vec2::ZERO;
+        let mut zoom_anchor: Option<ZoomAnchor> = None;
+        let mut initial_frac: Option<egui::Vec2> = None;
+        let mut last_picture_rect = egui::Rect::NOTHING;
+
+        for frame in 0..25 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * (1.0 / 60.0)),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(pointer));
+            if frame == 2 || frame == 3 {
+                raw.modifiers = egui::Modifiers::CTRL;
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 2.0),
+                    modifiers: egui::Modifiers::CTRL,
+                });
+            }
+            let _ = ctx.run(raw, |ctx| {
+                egui::SidePanel::left("test_nav").exact_width(280.0).show(ctx, |ui| {
+                    ui.label("files");
+                });
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let image_rect = ui.available_rect_before_wrap();
+                    let avail = image_rect.size();
+                    let (fit_w, fit_h) = (avail.x, avail.y);
+                    let fit_scale = 1.0_f32;
+                    let hovering = ui.rect_contains_pointer(image_rect);
+                    let zf = if hovering { ui.input(|i| i.zoom_delta()) } else { 1.0 };
+                    let mut pending = None;
+                    if (zf - 1.0).abs() > f32::EPSILON {
+                        let new_zoom = (zoom * zf.clamp(0.5, 2.0)).clamp(ZOOM_MIN, ZOOM_MAX);
+                        let old_draw = egui::vec2(fit_w, fit_h) * fit_scale * zoom;
+                        let anchor = (pointer - image_rect.min).clamp(egui::Vec2::ZERO, avail);
+                        let frac = match zoom_anchor.as_ref().filter(|z| z.pointer.distance(pointer) <= 1.0) {
+                            Some(z) => z.fraction,
+                            None => {
+                                let f = zoom_point_fraction(scroll_offset, anchor, avail, old_draw);
+                                zoom_anchor = Some(ZoomAnchor { pointer, fraction: f, avail, rotation: 0 });
+                                initial_frac = Some(f);
+                                f
+                            }
+                        };
+                        zoom = new_zoom;
+                        let new_draw = egui::vec2(fit_w, fit_h) * fit_scale * zoom;
+                        pending = Some(zoom_offset_for_point(frac, anchor, avail, new_draw));
+                    }
+                    let screen_size = egui::vec2(fit_w, fit_h) * fit_scale * zoom;
+                    let mut area = egui::ScrollArea::both()
+                        .id_salt("image_scroll")
+                        .auto_shrink([false, false]);
+                    if let Some(off) = pending {
+                        area = area.scroll_offset(off);
+                    }
+                    let out = area.show(ui, |ui| {
+                        let region = egui::vec2(screen_size.x.max(avail.x), screen_size.y.max(avail.y));
+                        let (region_rect, _) = ui.allocate_exact_size(region, egui::Sense::hover());
+                        last_picture_rect = egui::Rect::from_center_size(region_rect.center(), screen_size);
+                    });
+                    scroll_offset = out.state.offset;
+                });
+            });
+        }
+
+        assert!(zoom > 1.5, "expected Ctrl+scroll to zoom in, got {zoom}");
+        assert!(scroll_offset.x > 50.0 && scroll_offset.y > 10.0, "expected real ScrollArea offset to move, got {scroll_offset:?}");
+        let f = initial_frac.expect("initial fraction captured");
+        let spot_on_screen = egui::pos2(
+            last_picture_rect.min.x + f.x * last_picture_rect.width(),
+            last_picture_rect.min.y + f.y * last_picture_rect.height(),
+        );
+        assert!(
+            spot_on_screen.distance(pointer) < 0.5,
+            "image pixel under cursor drifted from {pointer:?} to {spot_on_screen:?} (zoom={zoom}, offset={scroll_offset:?}, rect={last_picture_rect:?})"
+        );
     }
 }

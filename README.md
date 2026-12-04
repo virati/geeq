@@ -55,7 +55,7 @@ To edit the selected picture in snaplite, pick 🎨 Snaplite in the radial menu 
 - **Opens on the top photo**: launching geeq or entering a folder opens the folder's first image (or the file you passed on the command line)
 - **Thumbnail grid**: `G` (or Options → Thumbnail grid) swaps the image view for a grid of the whole folder. Arrow keys move between cells, `Enter` or a click opens the photo, and right-click toggles it in group `0` (clipboard). Turn on Options → *Start in thumbnail grid* to open geeq in the grid every time (saved to `~/.config/geeq/start_in_grid.txt`)
 - **Fast keyboard browsing**: `↑`/`↓` or `[`/`]` step through images, with fast auto-repeat while held
-- **Image view** that fits the available space, with GPU-cheap zoom (scroll wheel or `+`/`-`, centered on the viewport) and drag-to-pan
+- **Image view** that fits the available space, with GPU-cheap zoom (`Ctrl`+scroll wheel zooms into the spot under the mouse cursor; `+`/`-` zoom around the center; `0` resets) and drag-to-pan
 - **Display-only rotation** via Rotate in the radial menu (90° per pick), or the left/right/reset bar in the full UI (doesn't touch the file on disk)
 - **EXIF**: key fields (date, ISO, shutter speed, f-stop, focal length) shown up front, everything else in a collapsible section
 - **RGB histogram** and a small radial HUD overlay of the current shot's exposure settings
