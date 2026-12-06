@@ -616,10 +616,109 @@ fn make_thumbnail(path: &Path) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied([w, h], thumb.as_raw()))
 }
 
+/// File size and last-modified timestamp read once from disk when a file is
+/// opened, pre-formatted so drawing the info band does no filesystem or
+/// timezone work per frame.
+#[derive(Clone, Default)]
+struct FileMeta {
+    size: Option<String>,
+    modified: Option<String>,
+}
+
+impl FileMeta {
+    fn from_path(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => Self {
+                size: Some(format_file_size(meta.len())),
+                modified: meta.modified().ok().and_then(format_modified),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn push_parts(&self, parts: &mut Vec<String>) {
+        if let Some(size) = &self.size {
+            parts.push(size.clone());
+        }
+        if let Some(modified) = &self.modified {
+            parts.push(modified.clone());
+        }
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while unit + 1 < UNITS.len() && value >= 1023.5 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 99.95 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn system_time_to_utc(time: std::time::SystemTime) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (secs, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let s = i64::try_from(d.as_secs()).ok()?;
+            let neg = s.checked_neg()?;
+            if d.subsec_nanos() == 0 {
+                (neg, 0)
+            } else {
+                (neg.checked_sub(1)?, 1_000_000_000 - d.subsec_nanos())
+            }
+        }
+    };
+    chrono::DateTime::from_timestamp(secs, nanos)
+}
+
+fn format_modified(time: std::time::SystemTime) -> Option<String> {
+    let utc = system_time_to_utc(time)?;
+    Some(utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn format_image_header(
+    name: &str,
+    primary: &str,
+    file_meta: &FileMeta,
+    zoom: Option<f32>,
+) -> String {
+    let mut parts = vec![primary.to_string()];
+    file_meta.push_parts(&mut parts);
+    match zoom {
+        Some(z) => format!("{name}  ({})  zoom {:.0}%", parts.join(", "), z * 100.0),
+        None => format!("{name}  ({})", parts.join(", ")),
+    }
+}
+
+fn format_video_header(name: &str, info: Option<VideoInfo>, file_meta: &FileMeta) -> String {
+    let mut parts = Vec::new();
+    if let Some(info) = info {
+        parts.push(format!("{}x{}", info.width, info.height));
+        parts.push(format!("{:.1} s", info.duration));
+    }
+    file_meta.push_parts(&mut parts);
+    if parts.is_empty() {
+        format!("🎬 {name}")
+    } else {
+        format!("🎬 {name}  ({})", parts.join(", "))
+    }
+}
+
 /// The selected video: its probe info and the evenly spaced preview frames
 /// as they stream in from the ffmpeg workers.
 struct VideoView {
     path: PathBuf,
+    file_meta: FileMeta,
     info: Option<VideoInfo>,
     frames: Vec<Option<TextureHandle>>,
     received: usize,
@@ -722,6 +821,7 @@ struct ExifInfo {
 /// background threads so the UI thread is never blocked by decoding.
 struct LoadedImage {
     path: PathBuf,
+    file_meta: FileMeta,
     texture: Option<TextureHandle>,
     size: egui::Vec2,
     exif: Option<ExifInfo>,
@@ -1279,6 +1379,12 @@ impl GeeqApp {
             .selected_file
             .as_ref()
             .and_then(|selected| self.files.iter().position(|f| f == selected));
+        if let Some(loaded) = &mut self.loaded {
+            loaded.file_meta = FileMeta::from_path(&loaded.path);
+        }
+        if let Some(video) = &mut self.video {
+            video.file_meta = FileMeta::from_path(&video.path);
+        }
     }
 
     fn refresh_dir(&mut self) {
@@ -1382,8 +1488,10 @@ impl GeeqApp {
         self.loaded = None;
         self.generation += 1;
         self.video_gen.store(self.generation, Ordering::Relaxed);
+        let file_meta = FileMeta::from_path(&path);
         self.video = Some(VideoView {
             path,
+            file_meta,
             info: None,
             frames: vec![None; VIDEO_PREVIEW_FRAMES],
             received: 0,
@@ -1773,8 +1881,10 @@ impl GeeqApp {
         self.generation += 1;
         self.video_gen.store(self.generation, Ordering::Relaxed);
         let gen = self.generation;
+        let file_meta = FileMeta::from_path(&path);
         self.loaded = Some(LoadedImage {
             path: path.clone(),
+            file_meta,
             texture: None,
             size: egui::Vec2::ZERO,
             exif: None,
@@ -2427,11 +2537,7 @@ impl GeeqApp {
         let expected = video.expected();
         ui.horizontal(|ui| {
             let name = video.path.file_name().unwrap_or_default().to_string_lossy();
-            let mut text = format!("🎬 {name}");
-            if let Some(info) = video.info {
-                text += &format!("  ({}x{}, {:.1} s)", info.width, info.height, info.duration);
-            }
-            ui.label(text);
+            ui.label(format_video_header(&name, video.info, &video.file_meta));
             if video.loading && video.error.is_none() && video.received < expected {
                 ui.spinner();
                 ui.label(format!("{}/{expected} frames", video.received));
@@ -5017,7 +5123,7 @@ impl GeeqApp {
                     let loaded = self.loaded.as_ref().unwrap();
                     ui.horizontal(|ui| {
                         let name = loaded.path.file_name().unwrap_or_default().to_string_lossy();
-                        if loaded.texture.is_some() {
+                        let header = if loaded.texture.is_some() {
                             // A PDF's render size changes on zoom; show its
                             // page count instead.
                             let size = loaded
@@ -5029,10 +5135,11 @@ impl GeeqApp {
                                     || format!("{}x{}", loaded.size.x as i32, loaded.size.y as i32),
                                     |(_, n)| format!("{n} pages"),
                                 );
-                            ui.label(format!("{name}  ({size})  zoom {:.0}%", self.zoom * 100.0));
+                            format_image_header(&name, &size, &loaded.file_meta, Some(self.zoom))
                         } else {
-                            ui.label(format!("{name}  (decoding...)"));
-                        }
+                            format_image_header(&name, "decoding...", &loaded.file_meta, None)
+                        };
+                        ui.label(header);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label = if self.show_info_panel { "Info ▶" } else { "◀ Info" };
                             if ui
@@ -5353,9 +5460,10 @@ impl GeeqApp {
     }
 
     /// A faint one-line caption along the bottom of the photo: name,
-    /// position in the folder, size, zoom, rotation and active filters.
-    fn draw_caption(&self, ui: &egui::Ui, rect: egui::Rect) {
-        let Some(loaded) = &self.loaded else { return };
+    /// position in the folder, resolution/pages, file size, last modified,
+    /// zoom, rotation and active filters.
+    fn caption_text(&self) -> Option<String> {
+        let loaded = self.loaded.as_ref()?;
         let name = loaded.path.file_name().unwrap_or_default().to_string_lossy();
         let mut text = name.to_string();
         if let Some(i) = self.selected_index {
@@ -5375,11 +5483,17 @@ impl GeeqApp {
             if pages.is_none() {
                 text += &format!("   {}x{}", loaded.size.x as i32, loaded.size.y as i32);
             }
-            if self.zoom > ZOOM_MIN {
-                text += &format!("   {:.0}%", self.zoom * 100.0);
-            }
         } else {
             text += "   decoding…";
+        }
+        if let Some(size) = &loaded.file_meta.size {
+            text += &format!("   {size}");
+        }
+        if let Some(modified) = &loaded.file_meta.modified {
+            text += &format!("   {modified}");
+        }
+        if loaded.texture.is_some() && self.zoom > ZOOM_MIN {
+            text += &format!("   {:.0}%", self.zoom * 100.0);
         }
         if self.rotation != 0 {
             text += &format!("   ⟳{}°", self.rotation as u32 * 90);
@@ -5407,6 +5521,11 @@ impl GeeqApp {
                 text += " …";
             }
         }
+        Some(text)
+    }
+
+    fn draw_caption(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some(text) = self.caption_text() else { return };
         ui.painter().text(
             rect.left_bottom() + egui::vec2(12.0, -10.0),
             egui::Align2::LEFT_BOTTOM,
@@ -6183,5 +6302,127 @@ mod zoom_tests {
             spot_on_screen.distance(pointer) < 0.5,
             "image pixel under cursor drifted from {pointer:?} to {spot_on_screen:?} (zoom={zoom}, offset={scroll_offset:?}, rect={last_picture_rect:?})"
         );
+    }
+}
+
+#[cfg(test)]
+mod info_band_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn formats_human_readable_file_sizes() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(1023), "1023 B");
+        assert_eq!(format_file_size(1024), "1.0 KB");
+        assert_eq!(format_file_size(1536), "1.5 KB");
+        assert_eq!(format_file_size(102_348), "99.9 KB");
+        assert_eq!(format_file_size(102_349), "100 KB");
+        assert_eq!(format_file_size(1_048_063), "1023 KB");
+        assert_eq!(format_file_size(1_048_064), "1.0 MB");
+        assert_eq!(format_file_size(4_521_984), "4.3 MB");
+        assert_eq!(format_file_size(150_000_000), "143 MB");
+        assert_eq!(format_file_size(1_500_000_000), "1.4 GB");
+        assert_eq!(format_file_size(2_500_000_000_000), "2.3 TB");
+    }
+
+    #[test]
+    fn converts_pre_and_post_epoch_system_times() {
+        let post = UNIX_EPOCH + Duration::new(1_700_000_000, 250_000_000);
+        let dt = system_time_to_utc(post).unwrap();
+        assert_eq!(dt.timestamp(), 1_700_000_000);
+        assert_eq!(dt.timestamp_subsec_nanos(), 250_000_000);
+
+        let pre = UNIX_EPOCH - Duration::new(1, 250_000_000);
+        let dt = system_time_to_utc(pre).unwrap();
+        assert_eq!(dt.timestamp(), -2);
+        assert_eq!(dt.timestamp_subsec_nanos(), 750_000_000);
+
+        let exact_pre = UNIX_EPOCH - Duration::from_secs(60);
+        let dt = system_time_to_utc(exact_pre).unwrap();
+        assert_eq!(dt.timestamp(), -60);
+        assert_eq!(dt.timestamp_subsec_nanos(), 0);
+    }
+
+    #[test]
+    fn reads_file_meta_from_disk() {
+        let path = std::env::temp_dir().join(format!("geeq-meta-test-{}.bin", std::process::id()));
+        fs::write(&path, vec![0u8; 2048]).unwrap();
+        let meta = FileMeta::from_path(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(meta.size.as_deref(), Some("2.0 KB"));
+        let modified = meta.modified.as_deref().expect("modified timestamp");
+        assert_eq!(modified.len(), 16, "expected YYYY-MM-DD HH:MM, got {modified}");
+        assert_eq!(&modified[4..5], "-");
+        assert_eq!(&modified[7..8], "-");
+        assert_eq!(&modified[10..11], " ");
+        assert_eq!(&modified[13..14], ":");
+    }
+
+    #[test]
+    fn formats_image_and_video_headers_with_file_meta() {
+        let meta = FileMeta {
+            size: Some("4.3 MB".to_string()),
+            modified: Some("2026-09-09 16:01".to_string()),
+        };
+        assert_eq!(
+            format_image_header("P1450209.JPG", "4592x3448", &meta, Some(1.0)),
+            "P1450209.JPG  (4592x3448, 4.3 MB, 2026-09-09 16:01)  zoom 100%"
+        );
+        assert_eq!(
+            format_image_header("P1450209.JPG", "decoding...", &meta, None),
+            "P1450209.JPG  (decoding..., 4.3 MB, 2026-09-09 16:01)"
+        );
+        assert_eq!(
+            format_video_header(
+                "clip.mp4",
+                Some(VideoInfo { duration: 12.3, width: 1920, height: 1080 }),
+                &meta,
+            ),
+            "🎬 clip.mp4  (1920x1080, 12.3 s, 4.3 MB, 2026-09-09 16:01)"
+        );
+        assert_eq!(
+            format_video_header("clip.mp4", None, &meta),
+            "🎬 clip.mp4  (4.3 MB, 2026-09-09 16:01)"
+        );
+    }
+
+    #[test]
+    fn compact_caption_includes_size_and_modified() {
+        let dir = std::env::temp_dir().join(format!("geeq-caption-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("photo.jpg");
+        fs::write(&file, vec![0u8; 4096]).unwrap();
+
+        let mut app = GeeqApp::new(Some(dir.clone()), false, "geeq");
+        app.files = vec![file.clone()];
+        app.selected_index = Some(0);
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("test", ColorImage::new([4, 3], vec![Color32::WHITE; 12]), TextureOptions::LINEAR);
+        app.loaded = Some(LoadedImage {
+            path: file.clone(),
+            file_meta: FileMeta {
+                size: Some("4.0 KB".to_string()),
+                modified: Some("2026-09-09 16:01".to_string()),
+            },
+            texture: Some(tex),
+            size: egui::vec2(4592.0, 3448.0),
+            exif: None,
+            histogram: None,
+            original: None,
+            anim_src: None,
+            anim: None,
+        });
+        assert_eq!(
+            app.caption_text().as_deref(),
+            Some("photo.jpg   1/1   4592x3448   4.0 KB   2026-09-09 16:01")
+        );
+        app.zoom = 1.5;
+        assert_eq!(
+            app.caption_text().as_deref(),
+            Some("photo.jpg   1/1   4592x3448   4.0 KB   2026-09-09 16:01   150%")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
