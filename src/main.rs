@@ -4100,7 +4100,7 @@ impl GeeqApp {
             (RadialAction::Grid, "▦\nGrid".to_string(), self.grid_mode, "Thumbnail grid (G)"),
             (RadialAction::Filters, "✨\nFilters".to_string(), self.filter_mode, "Live looks filters (F); pick looks in Options"),
             (RadialAction::Slideshow, "▶\nShow".to_string(), false, "Fullscreen slideshow (S)"),
-            (RadialAction::Rotate, "⟳\nRotate".to_string(), self.rotation != 0, "Rotate 90° (display only)"),
+            (RadialAction::Rotate, "⟲\nRotate".to_string(), self.rotation != 0, "Rotate 90° left (display only)"),
         ];
         if self.video.is_some() {
             items.push((RadialAction::Player, "🎞\nPlayer".to_string(), false, "Play this video in smplayer"));
@@ -4180,7 +4180,7 @@ impl GeeqApp {
             }
             RadialAction::Slideshow => self.start_slideshow(ctx),
             RadialAction::Rotate => {
-                self.rotation = (self.rotation + 1) % 4;
+                self.rotation = (self.rotation + 3) % 4;
                 self.record_activity();
                 return true;
             }
@@ -6144,6 +6144,27 @@ mod radial_tests {
         let marks = format_tag_marks(&tags);
         assert_eq!(marks.get(&a).map(String::as_str), Some("[0,3]"));
         assert_eq!(marks.get(&b).map(String::as_str), Some("[4]"));
+    }
+
+    #[test]
+    fn radial_rotate_goes_counter_clockwise() {
+        let mut app = GeeqApp::new(None, false, "geeq");
+        let ctx = egui::Context::default();
+        let rotate_item = app
+            .radial_items()
+            .into_iter()
+            .find(|(a, _, _, _)| matches!(a, RadialAction::Rotate))
+            .expect("Rotate radial item");
+        assert!(rotate_item.1.starts_with("⟲"));
+
+        for expected in [3u8, 2, 1, 0] {
+            assert!(app.radial_action(&ctx, RadialAction::Rotate));
+            assert_eq!(app.rotation, expected);
+        }
+        // In egui screen coordinates (+y down), 3 * pi/2 moves top (0, -1) to left (-1, 0).
+        let rot = egui::emath::Rot2::from_angle(3.0 * std::f32::consts::FRAC_PI_2);
+        let top = rot * egui::vec2(0.0, -1.0);
+        assert!((top.x - -1.0).abs() < 1e-5 && top.y.abs() < 1e-5, "got {top:?}");
     }
 }
 
