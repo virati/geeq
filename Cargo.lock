@@ -1477,11 +1477,13 @@ dependencies = [
  "egui",
  "image",
  "kamadak-exif",
+ "raw-window-handle",
  "rawler",
  "rfd",
  "serde",
  "serde_json",
  "turbojpeg",
+ "wayland-client",
 ]
 
 [[package]]
