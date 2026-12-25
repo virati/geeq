@@ -3784,12 +3784,7 @@ impl eframe::App for GeeqApp {
                 );
             }
 
-            let opens_radial = self.compact
-                && !right_click_used
-                && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
-                && ui
-                    .input(|i| i.pointer.interact_pos())
-                    .is_some_and(|p| central_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id()));
+            let opens_radial = self.should_open_picture_radial(ctx, ui, central_rect, right_click_used);
             if opens_radial {
                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                     self.close_radial();
@@ -4079,7 +4074,7 @@ impl GeeqApp {
             (RadialAction::Info, "◨\nInfo".to_string(), self.show_info_panel, "Histogram and EXIF (right)"),
             (RadialAction::Grid, "▦\nGrid".to_string(), self.grid_mode, "Thumbnail grid (G)"),
             (RadialAction::Options, "⚙\nOptions".to_string(), self.show_options, "Options panel: looks, slideshow, recent folders"),
-            (RadialAction::FullUi, "▣\nFull".to_string(), false, "Switch to the full UI (C)"),
+            (RadialAction::FullUi, "▣\nFull".to_string(), !self.compact, "Toggle full / compact UI (C)"),
             (RadialAction::Slideshow, "▶\nShow".to_string(), false, "Fullscreen slideshow (S)"),
             (RadialAction::KGallery, "🎬\nKGal".to_string(), false, "Looping video grid (K)"),
             (RadialAction::Filters, "✨\nFilters".to_string(), self.filter_mode, "Live looks filters (F); pick looks in Options"),
@@ -4129,7 +4124,7 @@ impl GeeqApp {
                 self.grid_scroll_pending = true;
             }
             RadialAction::Options => self.show_options = !self.show_options,
-            RadialAction::FullUi => self.set_compact(false),
+            RadialAction::FullUi => self.set_compact(!self.compact),
             RadialAction::Slideshow => self.start_slideshow(ctx),
             RadialAction::KGallery => self.open_kgallery(ctx),
             RadialAction::Filters => {
@@ -4479,6 +4474,22 @@ impl GeeqApp {
     /// The file the radial's file actions (groups, Delete, Move) act on.
     fn radial_target(&self) -> Option<PathBuf> {
         self.radial_file.clone().or_else(|| self.selected_file.clone())
+    }
+
+    /// Whether a right-press in the central pane should open the picture radial
+    /// (works in both compact and full UI modes).
+    fn should_open_picture_radial(
+        &self,
+        ctx: &egui::Context,
+        ui: &egui::Ui,
+        central_rect: egui::Rect,
+        right_click_used: bool,
+    ) -> bool {
+        !right_click_used
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| central_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id()))
     }
 
     /// Opens the file list's radial for `file` at `pos` (a right press on
@@ -5878,9 +5889,10 @@ mod gif_tests {
 
     #[test]
     fn radial_menu_panels_modes_actions_and_contextual_tools() {
-        let dir = std::env::temp_dir().join("geeq-test-radial-empty");
+        let dir = std::env::temp_dir().join(format!("geeq-test-radial-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
-        let mut app = GeeqApp::new(Some(dir), false, "geeq");
+        let mut app = GeeqApp::new(Some(dir.clone()), false, "geeq");
         app.selected_file = None;
         app.video = None;
         app.loaded = None;
@@ -5931,7 +5943,74 @@ mod gif_tests {
         assert_eq!(app.rotation, 3);
         assert!(!app.radial_action(&ctx, RadialAction::KGallery));
         assert!(app.error.as_deref().is_some_and(|e| e.starts_with("No videos in ")));
+
+        // FullUi toggles compact <-> full, and FullUi's active state reflects !compact.
+        assert!(app.compact);
+        assert!(!app.radial_items().into_iter().find(|(a, _, _, _)| *a == RadialAction::FullUi).unwrap().2);
+        assert!(!app.radial_action(&ctx, RadialAction::FullUi));
+        assert!(!app.compact);
+        assert!(app.radial_items().into_iter().find(|(a, _, _, _)| *a == RadialAction::FullUi).unwrap().2);
+        assert!(!app.radial_action(&ctx, RadialAction::FullUi));
+        assert!(app.compact);
         let _ = ctx.end_pass();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radial_menu_still_opens_in_full_ui_mode() {
+        let dir = std::env::temp_dir().join(format!("geeq-test-full-radial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut app = GeeqApp::new(Some(dir.clone()), false, "geeq");
+        app.set_compact(false);
+        assert!(!app.compact);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let click_pos = egui::pos2(700.0, 400.0);
+
+        // Pass 1: lay out panels (including full-mode rotate bar) so layer_id_at is populated.
+        let mut frame_input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        ctx.begin_pass(frame_input.clone());
+        let mut central_rect = egui::Rect::NOTHING;
+        let mut central_layer = egui::LayerId::background();
+        egui::SidePanel::left("nav_panel").default_width(280.0).show(&ctx, |_| {});
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            central_rect = ui.max_rect();
+            central_layer = ui.layer_id();
+            egui::TopBottomPanel::bottom("rotate_bar").show_inside(ui, |ui| {
+                ui.label("0°");
+            });
+        });
+        let _ = ctx.end_pass();
+        assert!(central_rect.contains(click_pos));
+        assert_eq!(ctx.layer_id_at(click_pos), Some(central_layer));
+
+        // Pass 2: secondary press in full mode triggers should_open_picture_radial.
+        frame_input.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        ctx.begin_pass(frame_input);
+        let mut opened = false;
+        egui::SidePanel::left("nav_panel").default_width(280.0).show(&ctx, |_| {});
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            let central_rect = ui.max_rect();
+            egui::TopBottomPanel::bottom("rotate_bar").show_inside(ui, |ui| {
+                ui.label("0°");
+            });
+            opened = app.should_open_picture_radial(&ctx, ui, central_rect, false);
+        });
+        let _ = ctx.end_pass();
+        assert!(opened);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
