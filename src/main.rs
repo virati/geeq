@@ -3509,23 +3509,20 @@ impl eframe::App for GeeqApp {
 }
 
 /// What a slot in the right-click radial menu does.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RadialAction {
     Files,
     Info,
-    Plots,
-    Video,
-    Sort,
     Grid,
-    Filters,
+    Options,
+    FullUi,
     Slideshow,
+    KGallery,
+    Filters,
     Rotate,
     Clip,
     Pause,
-    Folder,
-    Up,
-    Options,
-    FullUi,
+    KdeConnect,
     Player,
     Reader,
 }
@@ -3549,40 +3546,31 @@ impl GeeqApp {
 
     /// The radial menu's slots, clockwise from the top: action, label,
     /// whether it's currently on, and a hover hint.
+    ///
+    /// Grouped into panels/UI (`Files`, `Info`, `Grid`, `Options`, `Full`),
+    /// modes (`Show`, `KGal`), actions on the current image (`Filters`,
+    /// `Rotate`, contextual `Clip` / `Pause`), and contextual "open / send
+    /// with other tools" (`Send` via KDE Connect, `Player`, `Reader`).
     fn radial_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
-        let video = if self.video_mode {
-            "only"
-        } else {
-            match self.video_listing {
-                VideoListing::Hide => "hide",
-                VideoListing::List => "list",
-                VideoListing::Load => "load",
-            }
-        };
         let mut items = vec![
             (RadialAction::Files, "◧\nFiles".to_string(), self.show_nav_panel, "Folder and file browser (left)"),
             (RadialAction::Info, "◨\nInfo".to_string(), self.show_info_panel, "Histogram and EXIF (right)"),
-            (RadialAction::Plots, "⬓\nPlots".to_string(), self.show_dir_stats, "Folder exposure/sharpness plots (bottom)"),
-            (
-                RadialAction::Video,
-                format!("🎬\n{video}"),
-                self.video_mode || self.video_listing != VideoListing::Hide,
-                "Video mode: hide → list → load previews → videos only",
-            ),
-            (
-                RadialAction::Sort,
-                format!("⇅\n{}", self.sort_by.label()),
-                self.sort_by != SortBy::Name,
-                "Sort files: name → time → size",
-            ),
             (RadialAction::Grid, "▦\nGrid".to_string(), self.grid_mode, "Thumbnail grid (G)"),
-            (RadialAction::Filters, "✨\nFilters".to_string(), self.filter_mode, "Live looks filters (F); pick looks in Options"),
+            (RadialAction::Options, "⚙\nOptions".to_string(), self.show_options, "Options panel: looks, slideshow, recent folders"),
+            (RadialAction::FullUi, "▣\nFull".to_string(), false, "Switch to the full UI (C)"),
             (RadialAction::Slideshow, "▶\nShow".to_string(), false, "Fullscreen slideshow (S)"),
+            (RadialAction::KGallery, "🎬\nKGal".to_string(), false, "Looping video grid (K)"),
+            (RadialAction::Filters, "✨\nFilters".to_string(), self.filter_mode, "Live looks filters (F); pick looks in Options"),
             (RadialAction::Rotate, "⟳\nRotate".to_string(), self.rotation != 0, "Rotate 90° (display only)"),
         ];
+        if let Some(anim) = self.loaded.as_ref().and_then(|l| l.anim.as_ref()) {
+            let label = if anim.paused { "▶\nPlay" } else { "⏸\nPause" };
+            items.push((RadialAction::Pause, label.to_string(), anim.paused, "Pause / play the animation"));
+        }
         if let Some(path) = &self.selected_file {
             let on = self.clip_stack.contains(path);
             items.push((RadialAction::Clip, "📋\nClip".to_string(), on, "Add/remove this file in the clip stack (\\)"));
+            items.push((RadialAction::KdeConnect, "📱\nSend".to_string(), false, "Send this file via KDE Connect"));
         }
         if self.video.is_some() {
             items.push((RadialAction::Player, "🎞\nPlayer".to_string(), false, "Play this video in smplayer"));
@@ -3590,23 +3578,13 @@ impl GeeqApp {
         if self.selected_file.as_deref().is_some_and(is_pdf_file) {
             items.push((RadialAction::Reader, "📄\nReader".to_string(), false, "Open this PDF in your PDF reader"));
         }
-        if let Some(anim) = self.loaded.as_ref().and_then(|l| l.anim.as_ref()) {
-            let label = if anim.paused { "▶\nPlay" } else { "⏸\nPause" };
-            items.push((RadialAction::Pause, label.to_string(), anim.paused, "Pause / play the animation"));
-        }
-        items.extend([
-            (RadialAction::FullUi, "▣\nFull".to_string(), false, "Switch to the full UI (C)"),
-            (RadialAction::Folder, "📂\nOpen".to_string(), false, "Choose a folder"),
-            (RadialAction::Up, "⬆\nUp".to_string(), false, "Parent folder"),
-            (RadialAction::Options, "⚙\nOptions".to_string(), self.show_options, "Options panel: looks, slideshow, recent folders"),
-        ]);
         items
     }
 
-    /// Opens a file in another app: smplayer for the shown video, or the
-    /// desktop's default app (`xdg-open`, e.g. the PDF reader) for the
-    /// selected file. Waited on in the background so it isn't left as a
-    /// zombie.
+    /// Opens or sends a file in another app: `kdeconnect-handler` to send via
+    /// KDE Connect, `smplayer` for the shown video, or the desktop's default
+    /// app (`xdg-open`, e.g. the PDF reader) for the selected file. Waited on
+    /// in the background so it isn't left as a zombie.
     fn open_with(&mut self, program: &str, path: Option<PathBuf>) {
         let Some(path) = path else { return };
         match std::process::Command::new(program).arg(&path).spawn() {
@@ -3618,46 +3596,23 @@ impl GeeqApp {
     }
 
     /// Runs a radial menu action. Returns true if the menu should stay
-    /// open (actions you'd tap repeatedly, like cycling or rotating).
+    /// open (actions you'd tap repeatedly, like rotating or pausing).
     fn radial_action(&mut self, ctx: &egui::Context, action: RadialAction) -> bool {
         match action {
             RadialAction::Files => self.show_nav_panel = !self.show_nav_panel,
             RadialAction::Info => self.show_info_panel = !self.show_info_panel,
-            RadialAction::Plots => self.show_dir_stats = !self.show_dir_stats,
-            RadialAction::Video => {
-                let next = if self.video_mode {
-                    self.video_mode = false;
-                    VideoListing::Hide
-                } else {
-                    match self.video_listing {
-                        VideoListing::Hide => VideoListing::List,
-                        VideoListing::List => VideoListing::Load,
-                        VideoListing::Load => {
-                            self.video_mode = true;
-                            VideoListing::Load
-                        }
-                    }
-                };
-                if self.video_listing != next {
-                    self.video_listing = next;
-                    save_video_listing(next);
-                }
-                self.apply_video_settings();
-                return true;
-            }
-            RadialAction::Sort => {
-                self.cycle_sort();
-                return true;
-            }
             RadialAction::Grid => {
                 self.grid_mode = !self.grid_mode;
                 self.grid_scroll_pending = true;
             }
+            RadialAction::Options => self.show_options = !self.show_options,
+            RadialAction::FullUi => self.set_compact(false),
+            RadialAction::Slideshow => self.start_slideshow(ctx),
+            RadialAction::KGallery => self.open_kgallery(ctx),
             RadialAction::Filters => {
                 self.filter_mode = !self.filter_mode;
                 self.refilter();
             }
-            RadialAction::Slideshow => self.start_slideshow(ctx),
             RadialAction::Rotate => {
                 self.rotation = (self.rotation + 1) % 4;
                 self.record_activity();
@@ -3668,22 +3623,17 @@ impl GeeqApp {
                     self.toggle_clip_stack(ctx, path);
                 }
             }
-            RadialAction::Player => self.open_with("smplayer", self.video.as_ref().map(|v| v.path.clone())),
-            RadialAction::Reader => self.open_with("xdg-open", self.selected_file.clone()),
             RadialAction::Pause => {
                 if let Some(anim) = self.loaded.as_mut().and_then(|l| l.anim.as_mut()) {
                     anim.paused = !anim.paused;
                 }
                 return true;
             }
-            RadialAction::Folder => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.navigate_to(dir);
-                }
+            RadialAction::KdeConnect => {
+                self.open_with("kdeconnect-handler", self.selected_file.clone());
             }
-            RadialAction::Up => self.navigate_up(),
-            RadialAction::Options => self.show_options = !self.show_options,
-            RadialAction::FullUi => self.set_compact(false),
+            RadialAction::Player => self.open_with("smplayer", self.video.as_ref().map(|v| v.path.clone())),
+            RadialAction::Reader => self.open_with("xdg-open", self.selected_file.clone()),
         }
         false
     }
@@ -4611,6 +4561,62 @@ mod gif_tests {
         assert_eq!((frames[0].0.width(), frames[0].0.height()), (8, 6));
         assert!((frames[0].1 - 0.3).abs() < 1e-6);
         assert_ne!(frames[0].0.get_pixel(0, 0), frames[2].0.get_pixel(0, 0));
+    }
+
+    #[test]
+    fn radial_menu_panels_modes_actions_and_contextual_tools() {
+        let dir = std::env::temp_dir().join("geeq-test-radial-empty");
+        let _ = fs::create_dir_all(&dir);
+        let mut app = GeeqApp::new(Some(dir), false, "geeq");
+        app.selected_file = None;
+        app.video = None;
+        app.loaded = None;
+
+        // No file selected: panels, modes, and image actions only; no contextual tools.
+        let actions: Vec<RadialAction> = app.radial_items().into_iter().map(|(a, _, _, _)| a).collect();
+        assert_eq!(
+            actions,
+            vec![
+                RadialAction::Files,
+                RadialAction::Info,
+                RadialAction::Grid,
+                RadialAction::Options,
+                RadialAction::FullUi,
+                RadialAction::Slideshow,
+                RadialAction::KGallery,
+                RadialAction::Filters,
+                RadialAction::Rotate,
+            ]
+        );
+
+        // Selecting a photo adds Clip and KDE Connect Send, not Player/Reader.
+        app.selected_file = Some(PathBuf::from("/tmp/photo.jpg"));
+        let actions: Vec<RadialAction> = app.radial_items().into_iter().map(|(a, _, _, _)| a).collect();
+        assert!(actions.contains(&RadialAction::Clip));
+        assert!(actions.contains(&RadialAction::KdeConnect));
+        assert!(!actions.contains(&RadialAction::Player));
+        assert!(!actions.contains(&RadialAction::Reader));
+
+        // Selecting a PDF adds Reader alongside Clip and KDE Connect Send.
+        app.selected_file = Some(PathBuf::from("/tmp/doc.pdf"));
+        let actions: Vec<RadialAction> = app.radial_items().into_iter().map(|(a, _, _, _)| a).collect();
+        assert!(actions.contains(&RadialAction::KdeConnect));
+        assert!(actions.contains(&RadialAction::Reader));
+        assert!(!actions.contains(&RadialAction::Player));
+
+        // Our added icons must be present in egui's default proportional font.
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let font = egui::FontId::proportional(13.0);
+        assert!(ctx.fonts(|f| f.has_glyph(&font, '🎬')));
+        assert!(ctx.fonts(|f| f.has_glyph(&font, '📱')));
+
+        // Rotate stays open and advances rotation; KGallery closes the menu and reports empty folder.
+        assert!(app.radial_action(&ctx, RadialAction::Rotate));
+        assert_eq!(app.rotation, 1);
+        assert!(!app.radial_action(&ctx, RadialAction::KGallery));
+        assert!(app.error.as_deref().is_some_and(|e| e.starts_with("No videos in ")));
+        let _ = ctx.end_pass();
     }
 }
 
