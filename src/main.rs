@@ -464,6 +464,23 @@ fn save_sort_by(v: SortBy) {
     let _ = fs::write(path, format!("{}\n", v.label()));
 }
 
+fn load_grid_min_size() -> f32 {
+    config_file("grid_min_size.txt")
+        .and_then(|f| fs::read_to_string(f).ok())
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(GRID_MIN_SIZE_LO, GRID_MIN_SIZE_HI))
+        .unwrap_or(GRID_MIN_SIZE_DEFAULT)
+}
+
+fn save_grid_min_size(v: f32) {
+    let Some(path) = config_file("grid_min_size.txt") else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, format!("{:.0}\n", v.clamp(GRID_MIN_SIZE_LO, GRID_MIN_SIZE_HI)));
+}
+
 const SHOW_PDFS_FILE: &str = "show_pdfs.txt";
 const SHOW_RAWS_FILE: &str = "show_raws.txt";
 
@@ -861,13 +878,78 @@ enum LoadMsg {
 const NAV_INITIAL_DELAY: f64 = 0.25;
 const NAV_REPEAT_INTERVAL: f64 = 0.03;
 const ZOOM_MIN: f32 = 1.0;
-/// Longest edge of a decoded thumbnail (grid cells and the clip-stack popup).
-const THUMB_SIZE: u32 = 160;
+/// Longest edge of a decoded thumbnail (grid cells).
+const THUMB_SIZE: u32 = 384;
 /// Thumbnails decode on a small fixed pool so opening the grid on a big
 /// folder doesn't spawn a thread per image.
 const THUMB_WORKERS: usize = 4;
-const GRID_CELL: f32 = 176.0;
-const GRID_LABEL_H: f32 = 18.0;
+const GRID_MIN_SIZE_LO: f32 = 64.0;
+const GRID_MIN_SIZE_HI: f32 = 512.0;
+const GRID_MIN_SIZE_DEFAULT: f32 = 160.0;
+const GRID_GAP: f32 = 2.0;
+const GRID_PAD: f32 = 2.0;
+const GRID_LABEL_H: f32 = 16.0;
+
+/// Chooses `(cols, cell_size)` for `count` items inside `(avail_w, avail_h)`
+/// so each photo is at least `min_size` on its limiting side (when the
+/// viewport allows) while using as much of the full view space as possible:
+/// - If all `count` items fit on screen without scrolling at `>= min_size`,
+///   picks the `(cols, rows)` layout maximizing the limiting photo dimension
+///   (breaking ties by fewest empty slots, then largest cell area) and fills
+///   both the full width and full height.
+/// - Otherwise packs the maximum number of columns that keep `cell_w >= min_size`
+///   and stretches `cell_w` across 100% of `avail_w` (with square photo height).
+fn compute_grid_layout(
+    avail_w: f32,
+    avail_h: f32,
+    count: usize,
+    min_size: f32,
+    label_h: f32,
+    gap: f32,
+) -> (usize, egui::Vec2) {
+    let avail_w = avail_w.max(1.0);
+    let avail_h = avail_h.max(1.0);
+    let min_size = min_size.max(1.0);
+    if count == 0 {
+        return (1, egui::vec2(avail_w.floor().max(1.0), min_size + label_h));
+    }
+
+    let max_cols = (((avail_w + gap) / (min_size + gap)).floor() as usize).max(1).min(count);
+
+    // First try fitting every file on screen with no scrolling, maximizing
+    // photo size and filling the entire width & height.
+    let mut best_fit: Option<(usize, egui::Vec2, f32, usize, f32)> = None;
+    for cols in 1..=max_cols {
+        let rows = count.div_ceil(cols);
+        let cell_w = ((avail_w - (cols as f32 - 1.0) * gap) / cols as f32).floor().max(1.0);
+        let cell_h = ((avail_h - (rows as f32 - 1.0) * gap) / rows as f32).floor().max(1.0);
+        let photo_h = cell_h - label_h;
+        if cell_w >= min_size && photo_h >= min_size {
+            let limiting = cell_w.min(photo_h);
+            let empty = cols * rows - count;
+            let area = cell_w * photo_h;
+            let better = match best_fit {
+                None => true,
+                Some((_, _, best_lim, best_empty, best_area)) => {
+                    limiting > best_lim
+                        || (limiting == best_lim && empty < best_empty)
+                        || (limiting == best_lim && empty == best_empty && area > best_area)
+                }
+            };
+            if better {
+                best_fit = Some((cols, egui::vec2(cell_w, cell_h), limiting, empty, area));
+            }
+        }
+    }
+    if let Some((cols, cell, _, _, _)) = best_fit {
+        return (cols, cell);
+    }
+
+    // Scrollable grid: pack max_cols across the full width with zero right margin waste.
+    let cols = max_cols;
+    let cell_w = ((avail_w - (cols as f32 - 1.0) * gap) / cols as f32).floor().max(1.0);
+    (cols, egui::vec2(cell_w, cell_w + label_h))
+}
 const ZOOM_MAX: f32 = 8.0;
 const ZOOM_KEY_STEP: f32 = 1.25;
 /// Pixel-delta wheel travel (points) that advances one photo. Wayland often
@@ -1044,6 +1126,11 @@ struct GeeqApp {
     undo: Option<Undo>,
     /// Columns in the grid as last laid out, so Up/Down can move by a row.
     grid_cols: usize,
+    /// Minimum size (px) of each photo in the thumbnail grid; layout optimizes
+    /// cell size above this floor to fill the full view space.
+    grid_min_size: f32,
+    /// Show filenames beneath thumbnails in the grid (off by default).
+    grid_show_names: bool,
     /// Scroll the grid to the selected cell on the next frame.
     grid_scroll_pending: bool,
     /// Scroll the file list to the selected row on the next frame.
@@ -1212,6 +1299,8 @@ impl GeeqApp {
             notice: None,
             undo: None,
             grid_cols: 1,
+            grid_min_size: load_grid_min_size(),
+            grid_show_names: false,
             grid_scroll_pending: true,
             list_scroll_pending: false,
             show_dir_stats: photo,
@@ -2372,18 +2461,41 @@ impl GeeqApp {
     }
 
     /// Thumbnail grid of every image in the folder. Click opens a photo in
-    /// the single-image view; right-click toggles it in the clip stack (and
-    /// returns true so the radial menu stays shut).
+    /// the single-image view; right-click toggles it in group 0 (clipboard)
+    /// and returns true so the radial menu stays shut.
     fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
-        ui.horizontal(|ui| {
-            ui.label(format!("{} file(s)", self.files.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("View ▶").on_hover_text("Open the selected photo (Enter / G)").clicked() {
-                    self.grid_mode = false;
-                }
+        // Compact bottom bar keeps the entire area above it free for photos.
+        egui::TopBottomPanel::bottom("grid_bar")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(6, 3)),
+            )
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} file(s)", self.files.len()));
+                    ui.separator();
+                    ui.label("Min size");
+                    let slider = ui.add(
+                        egui::Slider::new(&mut self.grid_min_size, GRID_MIN_SIZE_LO..=GRID_MIN_SIZE_HI)
+                            .suffix(" px")
+                            .integer(),
+                    );
+                    if slider.changed() {
+                        save_grid_min_size(self.grid_min_size);
+                        self.grid_scroll_pending = true;
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.grid_show_names, "Names");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("View ▶").on_hover_text("Open the selected photo (Enter / G)").clicked() {
+                            self.grid_mode = false;
+                        }
+                    });
+                });
             });
-        });
-        ui.separator();
+
         if self.files.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.label(if self.video_mode { "No videos in this folder." } else { "No images in this folder." });
@@ -2391,12 +2503,36 @@ impl GeeqApp {
             return false;
         }
 
-        let spacing = ui.spacing().item_spacing;
-        let cell = egui::vec2(GRID_CELL, GRID_CELL + GRID_LABEL_H);
-        let cols = (((ui.available_width() + spacing.x) / (cell.x + spacing.x)).floor() as usize).max(1);
+        let label_h = if self.grid_show_names { GRID_LABEL_H } else { 0.0 };
+        ui.spacing_mut().item_spacing = egui::vec2(GRID_GAP, GRID_GAP);
+        let avail = ui.available_size();
+        // Reserve non-floating scrollbar width when scrolling is needed so the
+        // rightmost column never clips.
+        let scroll_reserve = if ui.spacing().scroll.floating {
+            0.0
+        } else {
+            ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + ui.spacing().scroll.bar_outer_margin
+        };
+        let (cols, cell) = {
+            let (c, sz) = compute_grid_layout(avail.x, avail.y, self.files.len(), self.grid_min_size, label_h, GRID_GAP);
+            let total_h = self.files.len().div_ceil(c) as f32 * (sz.y + GRID_GAP) - GRID_GAP;
+            if scroll_reserve > 0.0 && total_h > avail.y {
+                compute_grid_layout(
+                    (avail.x - scroll_reserve).max(1.0),
+                    avail.y,
+                    self.files.len(),
+                    self.grid_min_size,
+                    label_h,
+                    GRID_GAP,
+                )
+            } else {
+                (c, sz)
+            }
+        };
         self.grid_cols = cols;
         let rows = self.files.len().div_ceil(cols);
         let row_h = cell.y;
+        let photo_h = (cell.y - label_h).max(1.0);
 
         let mut area = egui::ScrollArea::vertical()
             .id_salt("grid_scroll")
@@ -2408,8 +2544,8 @@ impl GeeqApp {
         if self.grid_scroll_pending {
             self.grid_scroll_pending = false;
             if let Some(idx) = self.selected_index {
-                let top = (idx / cols) as f32 * (row_h + spacing.y);
-                let view_h = ui.available_height();
+                let top = (idx / cols) as f32 * (row_h + GRID_GAP);
+                let view_h = avail.y;
                 let offset = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("geeq_grid_offset"))).unwrap_or(0.0);
                 if top < offset {
                     area = area.vertical_scroll_offset(top);
@@ -2421,12 +2557,15 @@ impl GeeqApp {
 
         let gen = self.thumb_gen.load(Ordering::Relaxed);
         let loads_videos = self.loads_videos();
+        let show_names = self.grid_show_names;
         let mut clicked = None;
         let mut clipped = None;
         let mut cell_hovered = false;
         let output = area.show_rows(ui, row_h, rows, |ui, range| {
+            ui.spacing_mut().item_spacing = egui::vec2(GRID_GAP, GRID_GAP);
             for r in range {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(GRID_GAP, GRID_GAP);
                     for idx in (r * cols)..((r + 1) * cols).min(self.files.len()) {
                         let path = self.files[idx].clone();
                         let is_video = is_video_file(&path);
@@ -2438,15 +2577,15 @@ impl GeeqApp {
                         let painter = ui.painter_at(rect);
                         let selected = self.selected_index == Some(idx);
                         if selected {
-                            painter.rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                            painter.rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
                         } else if resp.hovered() {
-                            painter.rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                            painter.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
                         }
                         let thumb_rect = egui::Rect::from_min_size(
                             rect.min,
-                            egui::vec2(GRID_CELL, GRID_CELL),
+                            egui::vec2(cell.x, photo_h),
                         )
-                        .shrink(6.0);
+                        .shrink(GRID_PAD);
                         match self.thumbnail_cache.get(&path) {
                             Some(texture) => {
                                 let size = texture.size_vec2();
@@ -2463,6 +2602,14 @@ impl GeeqApp {
                                 painter.rect_filled(thumb_rect, 2.0, ui.visuals().faint_bg_color);
                             }
                         }
+                        if selected {
+                            painter.rect_stroke(
+                                rect,
+                                3.0,
+                                ui.visuals().selection.stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         if is_video {
                             painter.text(
                                 thumb_rect.left_top() + egui::vec2(4.0, 2.0),
@@ -2472,31 +2619,46 @@ impl GeeqApp {
                                 Color32::WHITE,
                             );
                         }
-                        let name = path
+                        let file_name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        let name = match self.tag_marks.get(&path) {
-                            Some(marks) => format!("{marks} {name}"),
-                            None => name,
-                        };
-                        let label_rect = egui::Rect::from_min_max(
-                            egui::pos2(rect.min.x + 4.0, rect.max.y - GRID_LABEL_H),
-                            egui::pos2(rect.max.x - 4.0, rect.max.y),
-                        );
-                        let galley = ui.painter().layout(
-                            name,
-                            egui::TextStyle::Small.resolve(ui.style()),
-                            ui.visuals().text_color(),
-                            label_rect.width(),
-                        );
-                        // Clipped to the label strip, so long names show only their first line.
-                        let painter = ui.painter_at(label_rect);
-                        painter.galley(
-                            egui::pos2(label_rect.center().x - galley.rect.width() / 2.0, label_rect.min.y),
-                            galley,
-                            ui.visuals().text_color(),
-                        );
+                        if show_names {
+                            let label = match self.tag_marks.get(&path) {
+                                Some(marks) => format!("{marks} {file_name}"),
+                                None => file_name,
+                            };
+                            let label_rect = egui::Rect::from_min_max(
+                                egui::pos2(rect.min.x + 2.0, rect.max.y - GRID_LABEL_H),
+                                egui::pos2(rect.max.x - 2.0, rect.max.y),
+                            );
+                            let galley = ui.painter().layout(
+                                label,
+                                egui::TextStyle::Small.resolve(ui.style()),
+                                ui.visuals().text_color(),
+                                label_rect.width(),
+                            );
+                            // Clipped to the label strip, so long names show only their first line.
+                            let painter = ui.painter_at(label_rect);
+                            painter.galley(
+                                egui::pos2(label_rect.center().x - galley.rect.width() / 2.0, label_rect.min.y),
+                                galley,
+                                ui.visuals().text_color(),
+                            );
+                        } else {
+                            if let Some(marks) = self.tag_marks.get(&path) {
+                                let galley = painter.layout_no_wrap(
+                                    marks.clone(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    Color32::WHITE,
+                                );
+                                let badge = egui::Align2::RIGHT_TOP
+                                    .anchor_size(thumb_rect.right_top() + egui::vec2(-3.0, 3.0), galley.size());
+                                painter.rect_filled(badge.expand2(egui::vec2(4.0, 1.0)), 3.0, Color32::from_black_alpha(180));
+                                painter.galley(badge.min, galley, Color32::WHITE);
+                            }
+                            resp.clone().on_hover_text(file_name);
+                        }
                         if resp.clicked() {
                             clicked = Some(idx);
                         }
@@ -3760,7 +3922,9 @@ impl eframe::App for GeeqApp {
 
         // The picture fills the window; everything else is reached through
         // the right-click radial menu.
-        let central_frame = if self.grid_mode || !self.compact {
+        let central_frame = if self.grid_mode {
+            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(GRID_GAP as i8))
+        } else if !self.compact {
             egui::Frame::central_panel(&ctx.style())
         } else {
             egui::Frame::new().fill(Color32::BLACK)
@@ -6011,6 +6175,40 @@ mod gif_tests {
         assert!(opened);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grid_defaults_hide_filenames_and_layout_maximizes_space() {
+        let dir = std::env::temp_dir().join(format!("geeq-test-grid-defaults-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let app = GeeqApp::new(Some(dir.clone()), false, "geeq");
+        assert!(!app.grid_show_names);
+        assert!((GRID_MIN_SIZE_LO..=GRID_MIN_SIZE_HI).contains(&app.grid_min_size));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Large folder (100 files) fills the full width with cell_w >= min_size.
+        let (cols, cell) = compute_grid_layout(1600.0, 900.0, 100, 160.0, 0.0, GRID_GAP);
+        assert_eq!(cols, 9);
+        assert!(cell.x >= 160.0);
+        let used_w = cols as f32 * cell.x + (cols as f32 - 1.0) * GRID_GAP;
+        assert!(used_w <= 1600.0 && 1600.0 - used_w < cols as f32);
+        assert_eq!(cell.x, cell.y);
+
+        // Small folder (12 files) optimizes cols x rows to fill BOTH width and height.
+        let (cols, cell) = compute_grid_layout(1600.0, 900.0, 12, 160.0, 0.0, GRID_GAP);
+        assert_eq!(cols, 4);
+        assert!(cell.x >= 390.0 && cell.y >= 295.0);
+        let rows = 12usize.div_ceil(cols);
+        assert_eq!(rows, 3);
+        assert!(cols as f32 * cell.x + (cols as f32 - 1.0) * GRID_GAP <= 1600.0);
+        assert!(rows as f32 * cell.y + (rows as f32 - 1.0) * GRID_GAP <= 900.0);
+
+        // Raising min_size reduces columns and keeps cell_w >= min_size.
+        let (cols_lg, cell_lg) = compute_grid_layout(1600.0, 900.0, 100, 350.0, 0.0, GRID_GAP);
+        assert_eq!(cols_lg, 4);
+        assert!(cell_lg.x >= 350.0);
+        assert!(cols_lg as f32 * cell_lg.x + (cols_lg as f32 - 1.0) * GRID_GAP <= 1600.0);
     }
 }
 
