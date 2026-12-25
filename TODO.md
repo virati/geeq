@@ -6,3 +6,4 @@
 - [ ] **geeq**: Create a new directory from the directory view.
 - [ ] **geeq**: Rename files from the file radial menu.
 - [ ] **geeq**: Bind `r` to rotate the image.
+- [x] **geeq**: Clean up the radial menu: add KDE Connect send (contextual), keep panels (`Files`, `Info`, `Grid`, `Options`, `Full`), modes (`Slideshow`, `kgallery`), image actions (`Filters`, `Rotate`, `Pause`, plus `0`–`4` inner ring), and contextual "open with other tools" (`Send`, `Player`, `Reader`, `Snaplite`); remove `Plots`, `Video`, `Sort`, `Open`, `Up`, and anything already easily present in the Files or Folders pane.
