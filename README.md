@@ -31,7 +31,7 @@ clicking. `C`, Options or Full in the radial menu switches to the full UI
 
 Video mode: add `--video` (or `-V`) to either command.
 
-The Files panel header has dropdowns next to the file count: 🎬 Video (hide / list / load previews / videos only), 📄 PDF (show / hide), 📷 Raw (show / hide), and ⇅ sort, which cycles name (A→Z) → time (newest first) → size (largest first) on each click. Folders always list by name. The sort is saved in `~/.config/geeq/sort.txt`; PDF and Raw settings are saved in `~/.config/geeq/show_pdfs.txt` and `show_raws.txt`.
+The Files panel header has a single **Types** dropdown matrix next to the file count (rows: Images, 📷 Raw, 📄 PDF, 🎬 Video; columns: Hide, List [videos without previews], Show, Only, plus Show all) and ⇅ sort, which cycles name (A→Z) → time (newest first) → size (largest first) on each click. Folders always list by name. Settings are saved in `~/.config/geeq/sort.txt`, `show_images.txt`, `show_raws.txt`, `show_pdfs.txt`, and `video_listing.txt`.
 
 kgallery: press `K` (or pick KGal in the radial menu, or start with `--kgallery`) to play the videos of the folder together in a looping NxN grid (needs libmpv). The videos are picked at random from the whole folder: the order is shuffled each time kgallery opens, and paging through the grid shows every video once. `Left`/`Right` change page (the next and previous pages are preloaded), `+`/`-` change the grid size (columns x rows, up to 8x6, not always square), `Space` pauses, `F11` is fullscreen, `Esc`/`Q` returns. `GEEQ_HWDEC` overrides mpv's hardware decoding (default `auto-safe`).
 

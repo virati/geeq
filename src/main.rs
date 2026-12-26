@@ -481,6 +481,7 @@ fn save_grid_min_size(v: f32) {
     let _ = fs::write(path, format!("{:.0}\n", v.clamp(GRID_MIN_SIZE_LO, GRID_MIN_SIZE_HI)));
 }
 
+const SHOW_IMAGES_FILE: &str = "show_images.txt";
 const SHOW_PDFS_FILE: &str = "show_pdfs.txt";
 const SHOW_RAWS_FILE: &str = "show_raws.txt";
 
@@ -1137,10 +1138,9 @@ struct GeeqApp {
     list_scroll_pending: bool,
     /// Folder-wide exposure/sharpness plots along the bottom.
     show_dir_stats: bool,
-    /// `--video`: list only videos and always load their previews.
-    video_mode: bool,
     video_listing: VideoListing,
-    /// PDFs and camera raws are listed (the PDF / Raw dropdowns).
+    /// Which non-video filetypes are listed (the Types matrix dropdown).
+    show_images: bool,
     show_pdfs: bool,
     show_raws: bool,
     sort_by: SortBy,
@@ -1304,10 +1304,10 @@ impl GeeqApp {
             grid_scroll_pending: true,
             list_scroll_pending: false,
             show_dir_stats: photo,
-            video_mode,
-            video_listing: load_video_listing(),
-            show_pdfs: load_shown(SHOW_PDFS_FILE),
-            show_raws: load_shown(SHOW_RAWS_FILE),
+            video_listing: if video_mode { VideoListing::Load } else { load_video_listing() },
+            show_images: if video_mode { false } else { load_shown(SHOW_IMAGES_FILE) },
+            show_pdfs: if video_mode { false } else { load_shown(SHOW_PDFS_FILE) },
+            show_raws: if video_mode { false } else { load_shown(SHOW_RAWS_FILE) },
             sort_by: load_sort_by(),
             video: None,
             video_tx,
@@ -1400,21 +1400,26 @@ impl GeeqApp {
     }
 
     fn lists_file(&self, path: &Path) -> bool {
-        if self.video_mode {
-            return is_video_file(path);
-        }
         if is_pdf_file(path) {
             return self.show_pdfs;
         }
         if is_raw_file(path) {
             return self.show_raws;
         }
-        is_image_file(path) || (self.video_listing != VideoListing::Hide && is_video_file(path))
+        if is_video_file(path) {
+            return self.video_listing != VideoListing::Hide;
+        }
+        self.show_images && has_extension(path, IMAGE_EXTENSIONS)
+    }
+
+    /// True when only videos are shown (no images, raws, or PDFs).
+    fn is_video_only(&self) -> bool {
+        !self.show_images && !self.show_raws && !self.show_pdfs && self.video_listing != VideoListing::Hide
     }
 
     /// Video previews (grid thumbnails and frame sheets) are decoded.
     fn loads_videos(&self) -> bool {
-        self.video_mode || self.video_listing == VideoListing::Load
+        self.video_listing == VideoListing::Load
     }
 
     /// Re-lists the current directory's contents without touching the
@@ -1739,20 +1744,6 @@ impl GeeqApp {
         let _ = self.thumb_jobs.send((gen, path));
     }
 
-    /// Re-lists the folder after a video setting changes, re-opening an
-    /// open video so a listed-only one starts loading, or dropping it if
-    /// videos are no longer listed.
-    fn apply_video_settings(&mut self) {
-        self.rescan_dir();
-        match self.selected_index {
-            Some(i) if self.video.is_some() => {
-                self.open_index(i);
-            }
-            None if self.video.is_some() => self.video = None,
-            _ => {}
-        }
-    }
-
     /// Moves to the next sort order and re-lists, keeping the open file
     /// selected and scrolled into view.
     fn cycle_sort(&mut self) {
@@ -1763,8 +1754,10 @@ impl GeeqApp {
         self.grid_scroll_pending = true;
     }
 
-    /// Re-lists after the PDF or Raw setting changes. If the open file is
-    /// now hidden, the first listed file opens instead.
+    /// Re-lists after any filetype visibility/loading setting changes.
+    /// If the open file is now hidden, opens the first listed file instead;
+    /// if a video stays open and previews just turned on, re-opens it so
+    /// frames begin extracting right away.
     fn apply_type_filter(&mut self) {
         let open = self.selected_file.clone();
         self.rescan_dir();
@@ -1778,7 +1771,13 @@ impl GeeqApp {
                 if !self.files.is_empty() {
                     self.open_index(0);
                 }
+            } else if self.video.is_some() {
+                if let Some(i) = self.selected_index {
+                    self.open_index(i);
+                }
             }
+        } else if !self.files.is_empty() {
+            self.open_index(0);
         }
     }
 
@@ -1887,67 +1886,204 @@ impl GeeqApp {
         self.record_activity();
     }
 
-    /// The "Video" dropdown next to the file count: how videos are listed,
-    /// plus video-only mode (also `--video` on the command line).
-    fn video_menu(&mut self, ui: &mut egui::Ui) {
-        let current = if self.video_mode {
-            "videos only"
+    /// Short summary shown on the Files panel's single Types dropdown button.
+    fn types_summary(&self) -> String {
+        if self.show_images
+            && self.show_raws
+            && self.show_pdfs
+            && self.video_listing == VideoListing::Load
+        {
+            return "Types: all ⏷".to_string();
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        if self.show_images {
+            parts.push("img");
+        }
+        if self.show_raws {
+            parts.push("raw");
+        }
+        if self.show_pdfs {
+            parts.push("pdf");
+        }
+        match self.video_listing {
+            VideoListing::Hide => {}
+            VideoListing::List => parts.push("vid*"),
+            VideoListing::Load => parts.push("vid"),
+        }
+        if parts.is_empty() {
+            "Types: none ⏷".to_string()
         } else {
-            match self.video_listing {
-                VideoListing::Hide => "hidden",
-                VideoListing::List => "listed",
-                VideoListing::Load => "previews",
-            }
-        };
-        ui.menu_button(format!("🎬 Video: {current} ⏷"), |ui| {
-            let modes = [
-                (VideoListing::Hide, "Hide videos"),
-                (VideoListing::List, "List, don't load"),
-                (VideoListing::Load, "List and load previews"),
-            ];
-            for (mode, label) in modes {
-                let on = !self.video_mode && self.video_listing == mode;
-                if ui.radio(on, label).clicked() {
-                    self.video_mode = false;
-                    if self.video_listing != mode {
-                        self.video_listing = mode;
-                        save_video_listing(mode);
-                    }
-                    self.apply_video_settings();
-                    ui.close();
-                }
-            }
-            ui.separator();
-            if ui
-                .radio(self.video_mode, "Videos only")
-                .on_hover_text("List only videos and load their previews (same as --video)")
-                .clicked()
-            {
-                self.video_mode = !self.video_mode;
-                self.apply_video_settings();
-                ui.close();
-            }
-        });
+            format!("Types: {} ⏷", parts.join("+"))
+        }
     }
 
-    /// A Show/Hide dropdown for one file type, next to the Video one.
-    /// Returns true when the setting changed.
-    fn shown_menu(ui: &mut egui::Ui, label: &str, shown: &mut bool, file: &str) -> bool {
-        let state = if *shown { "shown" } else { "hidden" };
+    /// Persists all four filetype filter settings after a batch change
+    /// (Only / Show all).
+    fn save_all_type_filters(&self) {
+        save_shown(SHOW_IMAGES_FILE, self.show_images);
+        save_shown(SHOW_RAWS_FILE, self.show_raws);
+        save_shown(SHOW_PDFS_FILE, self.show_pdfs);
+        save_video_listing(self.video_listing);
+    }
+
+    /// Single matrix dropdown in the Files panel header: one row per filetype
+    /// (Images, Raw, PDF, Video) and one column per option (Hide, List, Show,
+    /// Only). Stays open while clicking so combinations can be set up in one go.
+    fn types_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.menu_button(format!("{label}: {state} ⏷"), |ui| {
-            for (on, text) in [(true, "Show"), (false, "Hide")] {
-                if ui.radio(*shown == on, text).clicked() {
-                    if *shown != on {
-                        *shown = on;
-                        save_shown(file, on);
-                        changed = true;
-                    }
-                    ui.close();
+        egui::containers::menu::MenuButton::new(self.types_summary())
+            .config(
+                egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
+            .ui(ui, |ui| {
+                egui::Grid::new("files_type_matrix")
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("Type");
+                        ui.strong("Hide")
+                            .on_hover_text("Exclude this filetype from the file list and grid");
+                        ui.strong("List")
+                            .on_hover_text("List filenames without decoding previews (videos)");
+                        ui.strong("Show")
+                            .on_hover_text("Show and load previews for this filetype");
+                        ui.strong("Only")
+                            .on_hover_text("Show only this filetype (hide all others)");
+                        ui.end_row();
+
+                        // Images
+                        ui.label("Images");
+                        if ui.radio(!self.show_images, "").clicked() && self.show_images {
+                            self.show_images = false;
+                            save_shown(SHOW_IMAGES_FILE, false);
+                            changed = true;
+                        }
+                        ui.weak("—");
+                        if ui.radio(self.show_images, "").clicked() && !self.show_images {
+                            self.show_images = true;
+                            save_shown(SHOW_IMAGES_FILE, true);
+                            changed = true;
+                        }
+                        let images_only = self.show_images
+                            && !self.show_raws
+                            && !self.show_pdfs
+                            && self.video_listing == VideoListing::Hide;
+                        if ui.selectable_label(images_only, "Only").clicked() && !images_only {
+                            self.show_images = true;
+                            self.show_raws = false;
+                            self.show_pdfs = false;
+                            self.video_listing = VideoListing::Hide;
+                            self.save_all_type_filters();
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        // Raw
+                        ui.label("📷 Raw");
+                        if ui.radio(!self.show_raws, "").clicked() && self.show_raws {
+                            self.show_raws = false;
+                            save_shown(SHOW_RAWS_FILE, false);
+                            changed = true;
+                        }
+                        ui.weak("—");
+                        if ui.radio(self.show_raws, "").clicked() && !self.show_raws {
+                            self.show_raws = true;
+                            save_shown(SHOW_RAWS_FILE, true);
+                            changed = true;
+                        }
+                        let raws_only = !self.show_images
+                            && self.show_raws
+                            && !self.show_pdfs
+                            && self.video_listing == VideoListing::Hide;
+                        if ui.selectable_label(raws_only, "Only").clicked() && !raws_only {
+                            self.show_images = false;
+                            self.show_raws = true;
+                            self.show_pdfs = false;
+                            self.video_listing = VideoListing::Hide;
+                            self.save_all_type_filters();
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        // PDF
+                        ui.label("📄 PDF");
+                        if ui.radio(!self.show_pdfs, "").clicked() && self.show_pdfs {
+                            self.show_pdfs = false;
+                            save_shown(SHOW_PDFS_FILE, false);
+                            changed = true;
+                        }
+                        ui.weak("—");
+                        if ui.radio(self.show_pdfs, "").clicked() && !self.show_pdfs {
+                            self.show_pdfs = true;
+                            save_shown(SHOW_PDFS_FILE, true);
+                            changed = true;
+                        }
+                        let pdfs_only = !self.show_images
+                            && !self.show_raws
+                            && self.show_pdfs
+                            && self.video_listing == VideoListing::Hide;
+                        if ui.selectable_label(pdfs_only, "Only").clicked() && !pdfs_only {
+                            self.show_images = false;
+                            self.show_raws = false;
+                            self.show_pdfs = true;
+                            self.video_listing = VideoListing::Hide;
+                            self.save_all_type_filters();
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        // Video
+                        ui.label("🎬 Video");
+                        if ui.radio(self.video_listing == VideoListing::Hide, "").clicked()
+                            && self.video_listing != VideoListing::Hide
+                        {
+                            self.video_listing = VideoListing::Hide;
+                            save_video_listing(VideoListing::Hide);
+                            changed = true;
+                        }
+                        if ui.radio(self.video_listing == VideoListing::List, "").clicked()
+                            && self.video_listing != VideoListing::List
+                        {
+                            self.video_listing = VideoListing::List;
+                            save_video_listing(VideoListing::List);
+                            changed = true;
+                        }
+                        if ui.radio(self.video_listing == VideoListing::Load, "").clicked()
+                            && self.video_listing != VideoListing::Load
+                        {
+                            self.video_listing = VideoListing::Load;
+                            save_video_listing(VideoListing::Load);
+                            changed = true;
+                        }
+                        let video_only = self.is_video_only();
+                        if ui.selectable_label(video_only, "Only").clicked() && !video_only {
+                            self.show_images = false;
+                            self.show_raws = false;
+                            self.show_pdfs = false;
+                            self.video_listing = VideoListing::Load;
+                            self.save_all_type_filters();
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.separator();
+                let all_shown = self.show_images
+                    && self.show_raws
+                    && self.show_pdfs
+                    && self.video_listing == VideoListing::Load;
+                if ui.add_enabled(!all_shown, egui::Button::new("Show all")).clicked() {
+                    self.show_images = true;
+                    self.show_raws = true;
+                    self.show_pdfs = true;
+                    self.video_listing = VideoListing::Load;
+                    self.save_all_type_filters();
+                    changed = true;
                 }
-            }
-        });
-        changed
+            });
+        if changed {
+            self.apply_type_filter();
+        }
     }
 
     /// Kicks off decoding on background threads so the UI thread never blocks:
@@ -2498,7 +2634,7 @@ impl GeeqApp {
 
         if self.files.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.label(if self.video_mode { "No videos in this folder." } else { "No images in this folder." });
+                ui.label(if self.is_video_only() { "No videos in this folder." } else { "No files match the current type filter." });
             });
             return false;
         }
@@ -3493,7 +3629,7 @@ impl eframe::App for GeeqApp {
             .resizable(true)
             .default_height(150.0)
             .height_range(40.0..=600.0)
-            .show_animated(ctx, self.show_dir_stats && has_stats && !self.video_mode, |ui| {
+            .show_animated(ctx, self.show_dir_stats && has_stats && !self.is_video_only(), |ui| {
                 let current_path = self.loaded.as_ref().map(|l| l.path.as_path());
                 // Plots scale with the panel, so dragging its edge resizes them.
                 let plot_h = (ui.available_height() - 22.0).max(20.0);
@@ -3773,12 +3909,7 @@ impl eframe::App for GeeqApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(format!("Files ({})", self.files.len()));
-                    self.video_menu(ui);
-                    let pdf = Self::shown_menu(ui, "📄 PDF", &mut self.show_pdfs, SHOW_PDFS_FILE);
-                    let raw = Self::shown_menu(ui, "📷 Raw", &mut self.show_raws, SHOW_RAWS_FILE);
-                    if pdf || raw {
-                        self.apply_type_filter();
-                    }
+                    self.types_menu(ui);
                     if ui
                         .button(format!("⇅ {}", self.sort_by.label()))
                         .on_hover_text("Sort files: name → time (newest first) → size (largest first)")
@@ -6209,6 +6340,63 @@ mod gif_tests {
         assert_eq!(cols_lg, 4);
         assert!(cell_lg.x >= 350.0);
         assert!(cols_lg as f32 * cell_lg.x + (cols_lg as f32 - 1.0) * GRID_GAP <= 1600.0);
+    }
+
+    #[test]
+    fn types_matrix_supports_all_four_filetypes_and_combinations() {
+        let dir = std::env::temp_dir().join(format!("geeq-test-types-matrix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut app = GeeqApp::new(Some(dir.clone()), false, "geeq");
+
+        let jpg = Path::new("/tmp/a.jpg");
+        let raw = Path::new("/tmp/b.arw");
+        let pdf = Path::new("/tmp/c.pdf");
+        let vid = Path::new("/tmp/d.mp4");
+
+        // All four enabled (video = Load).
+        app.show_images = true;
+        app.show_raws = true;
+        app.show_pdfs = true;
+        app.video_listing = VideoListing::Load;
+        assert!(app.lists_file(jpg));
+        assert!(app.lists_file(raw));
+        assert!(app.lists_file(pdf));
+        assert!(app.lists_file(vid));
+        assert!(!app.is_video_only());
+        assert!(app.loads_videos());
+        assert_eq!(app.types_summary(), "Types: all ⏷");
+
+        // Custom mix: Raw + Video (list only, no previews), Images & PDF hidden.
+        app.show_images = false;
+        app.show_raws = true;
+        app.show_pdfs = false;
+        app.video_listing = VideoListing::List;
+        assert!(!app.lists_file(jpg));
+        assert!(app.lists_file(raw));
+        assert!(!app.lists_file(pdf));
+        assert!(app.lists_file(vid));
+        assert!(!app.is_video_only());
+        assert!(!app.loads_videos());
+        assert_eq!(app.types_summary(), "Types: raw+vid* ⏷");
+
+        // Video-only via --video CLI flag.
+        let v_app = GeeqApp::new(Some(dir.clone()), true, "geeq");
+        assert!(!v_app.lists_file(jpg));
+        assert!(!v_app.lists_file(raw));
+        assert!(!v_app.lists_file(pdf));
+        assert!(v_app.lists_file(vid));
+        assert!(v_app.is_video_only());
+        assert!(v_app.loads_videos());
+        assert_eq!(v_app.types_summary(), "Types: vid ⏷");
+
+        // None enabled.
+        app.show_raws = false;
+        app.video_listing = VideoListing::Hide;
+        assert!(!app.lists_file(jpg) && !app.lists_file(raw) && !app.lists_file(pdf) && !app.lists_file(vid));
+        assert_eq!(app.types_summary(), "Types: none ⏷");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
