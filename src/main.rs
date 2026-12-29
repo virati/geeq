@@ -40,12 +40,47 @@ struct TagPull {
     rx: mpsc::Receiver<PullEvent>,
 }
 
-/// What a button in the tags popup asked for.
+/// What a button in the groups bottom bar asked for.
 enum TagAction {
     Copy,
+    Select,
     Pull,
     Clear,
     Dismiss,
+}
+
+/// Distinct accent color for each numbered label group (0-4).
+fn tag_color(tag: usize) -> Color32 {
+    match tag {
+        0 => Color32::from_rgb(95, 180, 240),  // Sky blue (clipboard)
+        1 => Color32::from_rgb(235, 110, 100), // Coral
+        2 => Color32::from_rgb(240, 190, 75),  // Gold
+        3 => Color32::from_rgb(95, 200, 130),  // Emerald
+        4 => Color32::from_rgb(180, 130, 240), // Violet
+        _ => Color32::from_gray(180),
+    }
+}
+
+/// Whether none, some, or all target files belong to a label group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupMembership {
+    None,
+    Some,
+    All,
+}
+
+fn group_membership(list: &[PathBuf], targets: &[PathBuf]) -> GroupMembership {
+    if targets.is_empty() {
+        return GroupMembership::None;
+    }
+    let count = targets.iter().filter(|p| list.contains(*p)).count();
+    if count == 0 {
+        GroupMembership::None
+    } else if count == targets.len() {
+        GroupMembership::All
+    } else {
+        GroupMembership::Some
+    }
 }
 
 fn config_file(name: &str) -> Option<PathBuf> {
@@ -485,14 +520,15 @@ const SHOW_IMAGES_FILE: &str = "show_images.txt";
 const SHOW_PDFS_FILE: &str = "show_pdfs.txt";
 const SHOW_RAWS_FILE: &str = "show_raws.txt";
 
-/// Drag-and-drop payload: a file dragged from the list or grid onto a folder.
-struct DraggedFile(PathBuf);
+/// Drag-and-drop payload: one or more files dragged from the list or grid onto a folder.
+struct DraggedFiles(Vec<PathBuf>);
 
 /// The last delete or move, so it can be undone (Ctrl+Z or the notice).
 enum Undo {
-    /// Trashed; the file's full original path.
-    Trash(PathBuf),
-    Move { from: PathBuf, to: PathBuf },
+    /// Trashed; the files' full original paths.
+    Trash(Vec<PathBuf>),
+    /// Moved; `(from, to)` pairs.
+    Move(Vec<(PathBuf, PathBuf)>),
 }
 
 /// Moves `file` to `dest` (rename, or copy then remove across
@@ -994,6 +1030,12 @@ struct GeeqApp {
     files: Vec<PathBuf>,
     selected_file: Option<PathBuf>,
     selected_index: Option<usize>,
+    /// Multi-selected files in the current folder (empty during normal
+    /// single-file browsing). Label, move, trash, drag and send act on all
+    /// of these together when non-empty.
+    multi_selected: HashSet<PathBuf>,
+    /// Anchor index for Shift+Click and Shift+Arrow range selection.
+    selection_anchor: Option<usize>,
     loaded: Option<LoadedImage>,
     error: Option<String>,
     nav_held_key: Option<egui::Key>,
@@ -1018,11 +1060,13 @@ struct GeeqApp {
     /// Display-only rotation, in quarter turns clockwise (0..=3). Does not
     /// touch the file on disk.
     rotation: u8,
-    /// Numbered label groups 0-9 (index = group number). Group 0 is always
-    /// loaded into the clipboard; groups 1-9 copy from the bottom bar.
+    /// Numbered label groups 0-4 (index = group number). Group 0 is always
+    /// loaded into the clipboard; groups 1-4 copy from the bottom bar.
     tags: [Vec<PathBuf>; TAG_COUNT],
-    /// Per tagged file, its groups as "[0,3]", for the lists and the caption.
+    /// Per tagged file, its groups as "[0,3]", for the caption and plain text.
     tag_marks: HashMap<PathBuf, String>,
+    /// Per tagged file, its sorted group indices, for color-coded badges.
+    tag_lists: HashMap<PathBuf, Vec<usize>>,
     /// The raw pull in flight, and the outcome line of the last one.
     tag_pull: Option<TagPull>,
     tag_status: String,
@@ -1106,25 +1150,32 @@ struct GeeqApp {
     radial_held: bool,
     /// The held pointer has moved past the drag dead zone from `radial_press_pos`.
     radial_moved: bool,
-    /// The radial shows the file-list wheel (middle numbered groups 0-9,
-    /// far Delete | Move ring) instead of the picture view options.
+    /// The radial shows the file/grid wheel (inner numbered groups 0-4,
+    /// far Move arc, and Delete when `radial_allow_delete` is true) instead
+    /// of the picture view options.
     radial_numbers: bool,
+    /// Whether the far-left Delete arc is enabled on the open file radial
+    /// (true only from the file list, never on the picture or the grid).
+    radial_allow_delete: bool,
     /// When the radial menu opened (or its hold began), for quick-click detection.
     radial_opened_at: f64,
-    /// The file the wheel acts on: the right-clicked file list row. `None`
-    /// means the selected file.
+    /// The file the wheel acts on: the right-clicked file list row or grid
+    /// cell. `None` means the selected file(s).
     radial_file: Option<PathBuf>,
     /// The pointer went out to the far Move slot: the folder picker is
     /// open, at this point.
     radial_move: Option<egui::Pos2>,
     /// Folders one level up from the current one, cached per folder.
     folders_above: Option<(PathBuf, Vec<PathBuf>)>,
-    /// Delete was picked: the file, and where the pointer was, until the
+    /// Delete was picked: the file(s), and where the pointer was, until the
     /// confirm is answered.
-    confirm_delete: Option<(PathBuf, egui::Pos2)>,
+    confirm_delete: Option<(Vec<PathBuf>, egui::Pos2)>,
     /// The last delete/move result line, and how to undo it.
     notice: Option<String>,
     undo: Option<Undo>,
+    /// Last measured height of the bottom selection/groups bar so `show_notice`
+    /// floats cleanly above it even when wrapped onto multiple lines.
+    groups_bar_h: f32,
     /// Columns in the grid as last laid out, so Up/Down can move by a row.
     grid_cols: usize,
     /// Minimum size (px) of each photo in the thumbnail grid; layout optimizes
@@ -1231,6 +1282,8 @@ impl GeeqApp {
             files: Vec::new(),
             selected_file: None,
             selected_index: None,
+            multi_selected: HashSet::new(),
+            selection_anchor: None,
             loaded: None,
             error: None,
             nav_held_key: None,
@@ -1247,6 +1300,7 @@ impl GeeqApp {
             rotation: 0,
             tags: Default::default(),
             tag_marks: HashMap::new(),
+            tag_lists: HashMap::new(),
             tag_pull: None,
             tag_status: String::new(),
             looks_lib: Vec::new(),
@@ -1291,6 +1345,7 @@ impl GeeqApp {
             radial_held: false,
             radial_moved: false,
             radial_numbers: false,
+            radial_allow_delete: false,
             radial_opened_at: 0.0,
             radial_file: None,
             radial_move: None,
@@ -1298,6 +1353,7 @@ impl GeeqApp {
             confirm_delete: None,
             notice: None,
             undo: None,
+            groups_bar_h: 36.0,
             grid_cols: 1,
             grid_min_size: load_grid_min_size(),
             grid_show_names: false,
@@ -1473,6 +1529,17 @@ impl GeeqApp {
             .selected_file
             .as_ref()
             .and_then(|selected| self.files.iter().position(|f| f == selected));
+        if !self.multi_selected.is_empty() {
+            let listed: HashSet<&PathBuf> = self.files.iter().collect();
+            self.multi_selected.retain(|p| listed.contains(p));
+        }
+        if let Some(anchor) = self.selection_anchor {
+            if self.files.is_empty() {
+                self.selection_anchor = None;
+            } else if anchor >= self.files.len() {
+                self.selection_anchor = Some(self.files.len() - 1);
+            }
+        }
         if let Some(loaded) = &mut self.loaded {
             loaded.file_meta = FileMeta::from_path(&loaded.path);
         }
@@ -1484,6 +1551,8 @@ impl GeeqApp {
     fn refresh_dir(&mut self) {
         self.selected_index = None;
         self.selected_file = None;
+        self.multi_selected.clear();
+        self.selection_anchor = None;
         self.loaded = None;
         self.video = None;
         self.generation += 1;
@@ -1640,21 +1709,148 @@ impl GeeqApp {
         });
     }
 
+    /// Multi-selected files in the current folder's display order.
+    fn selected_files_ordered(&self) -> Vec<PathBuf> {
+        if self.multi_selected.is_empty() {
+            return Vec::new();
+        }
+        self.files
+            .iter()
+            .filter(|p| self.multi_selected.contains(*p))
+            .cloned()
+            .collect()
+    }
+
+    /// The file(s) that keyboard shortcuts and batch actions currently target:
+    /// all multi-selected files when any are selected, otherwise the open file.
+    fn active_targets(&self) -> Vec<PathBuf> {
+        if !self.multi_selected.is_empty() {
+            let ordered = self.selected_files_ordered();
+            if !ordered.is_empty() {
+                return ordered;
+            }
+        }
+        self.selected_file.iter().cloned().collect()
+    }
+
+    /// Files carried when dragging `file` (all multi-selected files if `file`
+    /// is part of the selection, otherwise just `file`).
+    fn drag_payload_for(&self, file: &Path) -> Vec<PathBuf> {
+        if self.multi_selected.contains(file) {
+            let ordered = self.selected_files_ordered();
+            if !ordered.is_empty() {
+                return ordered;
+            }
+        }
+        vec![file.to_path_buf()]
+    }
+
+    fn clear_multi_selection(&mut self) {
+        self.multi_selected.clear();
+    }
+
+    fn select_all_files(&mut self) {
+        self.multi_selected.clear();
+        for p in &self.files {
+            self.multi_selected.insert(p.clone());
+        }
+        if self.selection_anchor.is_none() && !self.files.is_empty() {
+            self.selection_anchor = self.selected_index.or(Some(0));
+        }
+    }
+
+    /// Selects every file in the current folder that belongs to label group `tag`.
+    fn select_group_in_folder(&mut self, tag: usize) {
+        let group: HashSet<&PathBuf> = self.tags[tag].iter().collect();
+        self.multi_selected.clear();
+        let mut first_idx = None;
+        for (i, p) in self.files.iter().enumerate() {
+            if group.contains(p) {
+                self.multi_selected.insert(p.clone());
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                }
+            }
+        }
+        if let Some(i) = first_idx {
+            self.selection_anchor = Some(i);
+            self.select_index(i);
+            self.list_scroll_pending = true;
+            self.grid_scroll_pending = true;
+        }
+    }
+
+    /// Toggles `self.files[idx]` in `multi_selected` and updates focus/anchor.
+    /// When `seed_current` is true (file-list Ctrl+Click) and no multi-selection
+    /// exists yet, the currently open file is included first so Click A then
+    /// Ctrl+Click B selects both A and B.
+    fn toggle_multi_select(&mut self, idx: usize, seed_current: bool) {
+        let Some(path) = self.files.get(idx).cloned() else { return };
+        if seed_current && self.multi_selected.is_empty() {
+            if let Some(cur) = self.selected_file.clone() {
+                if cur != path && self.files.contains(&cur) {
+                    self.multi_selected.insert(cur);
+                }
+            }
+        }
+        if !self.multi_selected.remove(&path) {
+            self.multi_selected.insert(path);
+        }
+        self.selection_anchor = Some(idx);
+        if self.selected_index != Some(idx) {
+            self.select_index(idx);
+        }
+    }
+
+    /// Selects the contiguous range between `selection_anchor` and `idx`.
+    /// When `additive` is true (Ctrl+Shift+Click), unions with existing selection.
+    fn select_range_to(&mut self, idx: usize, additive: bool) {
+        if idx >= self.files.len() {
+            return;
+        }
+        let anchor = self
+            .selection_anchor
+            .or(self.selected_index)
+            .unwrap_or(idx)
+            .min(self.files.len().saturating_sub(1));
+        self.selection_anchor = Some(anchor);
+        if !additive {
+            self.multi_selected.clear();
+        }
+        let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+        for p in &self.files[lo..=hi] {
+            self.multi_selected.insert(p.clone());
+        }
+        if self.selected_index != Some(idx) {
+            self.select_index(idx);
+        }
+    }
+
     /// A label group's files, shell-quoted and space-separated so they can
     /// be pasted straight into a terminal as arguments to `cp`/`mv`/etc.
     fn tag_text(&self, tag: usize) -> String {
         self.tags[tag].iter().map(|p| shell_quote(p)).collect::<Vec<_>>().join(" ")
     }
 
-    /// Toggles `path` in numbered label group `tag` (0-9). Group 0 is always
-    /// loaded into the system clipboard; groups 1-9 copy from the bottom bar.
-    fn toggle_tag(&mut self, ctx: &egui::Context, tag: usize, path: PathBuf) {
+    /// Smart batch toggle for numbered label group `tag` (0-4):
+    /// if all `paths` are already in the group, removes all of them;
+    /// otherwise adds every missing path in order without duplicates.
+    /// Group 0 is always loaded into the system clipboard.
+    fn toggle_tag_many(&mut self, ctx: &egui::Context, tag: usize, paths: &[PathBuf]) {
+        if paths.is_empty() || tag >= TAG_COUNT {
+            return;
+        }
         let list = &mut self.tags[tag];
-        match list.iter().position(|p| *p == path) {
-            Some(pos) => {
-                list.remove(pos);
+        let all_present = paths.iter().all(|p| list.contains(p));
+        if all_present {
+            let remove: HashSet<&PathBuf> = paths.iter().collect();
+            list.retain(|p| !remove.contains(p));
+        } else {
+            for path in paths {
+                if !list.contains(path) {
+                    list.push(path.clone());
+                }
             }
-            None => list.push(path),
         }
         self.rebuild_tag_marks();
         if tag == 0 {
@@ -1673,6 +1869,7 @@ impl GeeqApp {
 
     fn rebuild_tag_marks(&mut self) {
         self.tag_marks = format_tag_marks(&self.tags);
+        self.tag_lists = format_tag_lists(&self.tags);
     }
 
     /// Copies the raws of every file in group `tag` from the camera card to
@@ -1781,86 +1978,185 @@ impl GeeqApp {
         }
     }
 
-    /// Moves `file` into `dir` (rename, or copy + delete across
-    /// filesystems), refusing to overwrite. The clip stack follows the file
-    /// to its new path, and if it was the open file the next one opens.
-    fn move_file_to_dir(&mut self, ctx: &egui::Context, file: PathBuf, dir: PathBuf) {
-        let Some(name) = file.file_name() else { return };
-        if file.parent() == Some(dir.as_path()) {
+    /// Moves one or more `files` into `dir` (rename, or copy + delete across
+    /// filesystems), refusing to overwrite. Label groups follow moved files to
+    /// their new paths, and Undo restores the entire batch.
+    fn move_files_to_dir(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, dir: PathBuf) {
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for file in files {
+            let Some(name) = file.file_name() else { continue };
+            if file.parent() == Some(dir.as_path()) {
+                continue;
+            }
+            let dest = dir.join(name);
+            match move_path(&file, &dest) {
+                Ok(()) => moved.push((file, dest)),
+                Err(err) => errors.push(err),
+            }
+        }
+        if moved.is_empty() {
+            if let Some(err) = errors.into_iter().next() {
+                self.notice = Some(err);
+                self.undo = None;
+            }
             return;
         }
-        let dest = dir.join(name);
-        if let Err(err) = move_path(&file, &dest) {
-            self.notice = Some(err);
-            self.undo = None;
-            return;
-        }
-        self.notice = Some(format!("Moved {} to {}", file_name_of(&file), dir.display()));
-        self.undo = Some(Undo::Move { from: file.clone(), to: dest.clone() });
-        self.forget_file(ctx, file, Some(dest));
+        let summary = if moved.len() == 1 {
+            format!("Moved {} to {}", file_name_of(&moved[0].0), dir.display())
+        } else {
+            format!("Moved {} files to {}", moved.len(), dir.display())
+        };
+        self.notice = Some(if errors.is_empty() {
+            summary
+        } else {
+            format!("{summary} ({} skipped: {})", errors.len(), errors[0])
+        });
+        let updates: Vec<(PathBuf, Option<PathBuf>)> =
+            moved.iter().map(|(from, to)| (from.clone(), Some(to.clone()))).collect();
+        self.undo = Some(Undo::Move(moved));
+        self.forget_files(ctx, updates);
     }
 
-    /// Moves `file` to the freedesktop trash (never a plain delete).
-    fn trash_file(&mut self, ctx: &egui::Context, file: PathBuf) {
-        let original = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-        if let Err(e) = trash::delete(&file) {
-            self.notice = Some(format!("Could not move {} to the trash: {e}", file.display()));
-            self.undo = None;
+    /// Moves one or more `files` to the freedesktop trash (never a plain delete).
+    fn trash_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
+        let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for file in files {
+            let original = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            match trash::delete(&file) {
+                Ok(()) => trashed.push((file, original)),
+                Err(e) => errors.push(format!("Could not move {} to the trash: {e}", file.display())),
+            }
+        }
+        if trashed.is_empty() {
+            if let Some(err) = errors.into_iter().next() {
+                self.notice = Some(err);
+                self.undo = None;
+            }
             return;
         }
-        self.notice = Some(format!("Moved {} to the trash", file.display()));
-        self.undo = Some(Undo::Trash(original));
-        self.forget_file(ctx, file, None);
+        let summary = if trashed.len() == 1 {
+            format!("Moved {} to the trash", trashed[0].0.display())
+        } else {
+            format!("Moved {} files to the trash", trashed.len())
+        };
+        self.notice = Some(if errors.is_empty() {
+            summary
+        } else {
+            format!("{summary} ({} failed)", errors.len())
+        });
+        let updates: Vec<(PathBuf, Option<PathBuf>)> =
+            trashed.iter().map(|(file, _)| (file.clone(), None)).collect();
+        let originals: Vec<PathBuf> = trashed.into_iter().map(|(_, orig)| orig).collect();
+        self.undo = Some(Undo::Trash(originals));
+        self.forget_files(ctx, updates);
     }
 
-    /// Undoes the last delete or move, refusing to overwrite anything now
-    /// in the way, then opens the file again if it is back in this folder.
+    /// Undoes the last delete or move (single file or batch), refusing to
+    /// overwrite anything now in the way, then opens the restored file(s).
     fn undo_last(&mut self, ctx: &egui::Context) {
         let Some(undo) = self.undo.take() else { return };
-        let (result, back) = match &undo {
-            Undo::Trash(original) => (restore_from_trash(original), original.clone()),
-            Undo::Move { from, to } => (move_path(to, from), from.clone()),
-        };
-        if let Err(err) = result {
-            self.notice = Some(err);
+        let mut restored: Vec<PathBuf> = Vec::new();
+        let mut tag_updates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        match undo {
+            Undo::Trash(originals) => {
+                for original in originals {
+                    match restore_from_trash(&original) {
+                        Ok(()) => restored.push(original),
+                        Err(err) => errors.push(err),
+                    }
+                }
+            }
+            Undo::Move(pairs) => {
+                for (from, to) in pairs {
+                    match move_path(&to, &from) {
+                        Ok(()) => {
+                            tag_updates.push((to, Some(from.clone())));
+                            restored.push(from);
+                        }
+                        Err(err) => errors.push(err),
+                    }
+                }
+            }
+        }
+        if !tag_updates.is_empty() {
+            self.forget_files(ctx, tag_updates);
+        }
+        if restored.is_empty() {
+            if let Some(err) = errors.into_iter().next() {
+                self.notice = Some(err);
+            }
             return;
         }
-        if let Undo::Move { to, .. } = &undo {
-            self.forget_file(ctx, to.clone(), Some(back.clone()));
-        }
-        self.notice = Some(format!("Undone: {} is back", back.display()));
+        let summary = if restored.len() == 1 {
+            format!("Undone: {} is back", restored[0].display())
+        } else {
+            format!("Undone: {} files are back", restored.len())
+        };
+        self.notice = Some(if errors.is_empty() {
+            summary
+        } else {
+            format!("{summary} ({} failed)", errors.len())
+        });
         self.rescan_dir();
-        let back = fs::canonicalize(&back).unwrap_or(back);
-        if let Some(i) = self.files.iter().position(|p| fs::canonicalize(p).is_ok_and(|p| p == back)) {
+        let canonical_back: Vec<PathBuf> = restored
+            .into_iter()
+            .map(|p| fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        let mut first_idx = None;
+        let mut matched: Vec<PathBuf> = Vec::new();
+        for (i, p) in self.files.iter().enumerate() {
+            if fs::canonicalize(p).is_ok_and(|cp| canonical_back.contains(&cp)) {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                }
+                matched.push(p.clone());
+            }
+        }
+        if matched.len() > 1 {
+            self.multi_selected = matched.into_iter().collect();
+        }
+        if let Some(i) = first_idx {
             self.open_index(i);
+            self.selection_anchor = Some(i);
             self.list_scroll_pending = true;
             self.grid_scroll_pending = true;
         }
     }
 
-    /// After `file` was moved to `dest` (or trashed, `None`): the label
-    /// groups follow it (or drop it) — refreshing the clipboard if group 0
-    /// changed — and if it was the open file the next one opens.
-    fn forget_file(&mut self, ctx: &egui::Context, file: PathBuf, dest: Option<PathBuf>) {
+    /// After one or more files were moved (`Some(dest)`) or trashed (`None`):
+    /// label groups follow them (or drop them) — refreshing the clipboard if
+    /// group 0 changed — and if the open file left, the nearest remaining one opens.
+    fn forget_files(&mut self, ctx: &egui::Context, updates: Vec<(PathBuf, Option<PathBuf>)>) {
+        if updates.is_empty() {
+            return;
+        }
         self.error = None;
         let mut group0_changed = false;
-        match &dest {
-            Some(dest) => {
-                for (i, list) in self.tags.iter_mut().enumerate() {
-                    for entry in list.iter_mut().filter(|p| **p == file) {
-                        *entry = dest.clone();
-                        if i == 0 {
-                            group0_changed = true;
+        let mut removed_set: HashSet<PathBuf> = HashSet::new();
+        for (file, dest) in &updates {
+            removed_set.insert(file.clone());
+            self.multi_selected.remove(file);
+            match dest {
+                Some(dest) => {
+                    for (i, list) in self.tags.iter_mut().enumerate() {
+                        for entry in list.iter_mut().filter(|p| **p == *file) {
+                            *entry = dest.clone();
+                            if i == 0 {
+                                group0_changed = true;
+                            }
                         }
                     }
                 }
-            }
-            None => {
-                for (i, list) in self.tags.iter_mut().enumerate() {
-                    let before = list.len();
-                    list.retain(|p| *p != file);
-                    if i == 0 && list.len() != before {
-                        group0_changed = true;
+                None => {
+                    for (i, list) in self.tags.iter_mut().enumerate() {
+                        let before = list.len();
+                        list.retain(|p| *p != *file);
+                        if i == 0 && list.len() != before {
+                            group0_changed = true;
+                        }
                     }
                 }
             }
@@ -1869,10 +2165,10 @@ impl GeeqApp {
             ctx.copy_text(self.tag_text(0));
         }
         self.rebuild_tag_marks();
-        self.exposure_points.retain(|p| p.path != file);
-        self.sharpness_points.retain(|p| p.path != file);
-        let was_open = self.selected_file.as_ref() == Some(&file);
-        let old_index = self.files.iter().position(|p| *p == file);
+        self.exposure_points.retain(|p| !removed_set.contains(&p.path));
+        self.sharpness_points.retain(|p| !removed_set.contains(&p.path));
+        let was_open = self.selected_file.as_ref().is_some_and(|f| removed_set.contains(f));
+        let old_index = self.selected_file.as_ref().and_then(|f| self.files.iter().position(|p| p == f));
         self.rescan_dir();
         if was_open {
             self.loaded = None;
@@ -2583,22 +2879,45 @@ impl GeeqApp {
     }
 
     fn step_selection(&mut self, step: i32) {
+        self.step_selection_with_mods(step, false, false);
+    }
+
+    /// Steps focus by `step` files.
+    /// - Plain: moves focus and clears any multi-selection.
+    /// - Shift: extends/contracts contiguous range from `selection_anchor`.
+    /// - Ctrl: moves focus without clearing existing multi-selection.
+    fn step_selection_with_mods(&mut self, step: i32, shift: bool, ctrl: bool) {
         if self.files.is_empty() {
             return;
         }
         let len = self.files.len() as i32;
         let current = self.selected_index.map(|i| i as i32).unwrap_or(-1);
         let next = (current + step).clamp(0, len - 1);
-        // At either end of the folder, don't re-decode the photo already shown.
-        if next != current {
-            self.select_index(next as usize);
-            self.list_scroll_pending = true;
+        if next == current {
+            return;
         }
+        let next_idx = next as usize;
+        if shift {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = self.selected_index.or(Some(next_idx));
+            }
+            self.select_range_to(next_idx, ctrl);
+        } else if ctrl {
+            self.selection_anchor = Some(next_idx);
+            self.select_index(next_idx);
+        } else {
+            self.clear_multi_selection();
+            self.selection_anchor = Some(next_idx);
+            self.select_index(next_idx);
+        }
+        self.list_scroll_pending = true;
     }
 
     /// Thumbnail grid of every image in the folder. Click opens a photo in
-    /// the single-image view; right-click toggles it in group 0 (clipboard)
-    /// and returns true so the radial menu stays shut.
+    /// the single-image view; Ctrl+Click / Shift+Click / corner check selects
+    /// multiple photos; right-click opens the group/Move radial (quick
+    /// right-click toggles group 0 / clipboard) and returns true so the
+    /// picture radial menu stays shut.
     fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         // Compact bottom bar keeps the entire area above it free for photos.
         egui::TopBottomPanel::bottom("grid_bar")
@@ -2610,7 +2929,14 @@ impl GeeqApp {
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} file(s)", self.files.len()));
+                    if self.multi_selected.is_empty() {
+                        ui.label(format!("{} file(s)", self.files.len()));
+                    } else {
+                        ui.colored_label(
+                            Color32::from_rgb(120, 195, 250),
+                            format!("{} / {} selected", self.multi_selected.len(), self.files.len()),
+                        );
+                    }
                     ui.separator();
                     ui.label("Min size");
                     let slider = ui.add(
@@ -2691,11 +3017,25 @@ impl GeeqApp {
             }
         }
 
+        enum GridClick {
+            Open(usize),
+            Toggle(usize),
+            Range { idx: usize, additive: bool },
+        }
+
         let gen = self.thumb_gen.load(Ordering::Relaxed);
         let loads_videos = self.loads_videos();
         let show_names = self.grid_show_names;
-        let mut clicked = None;
-        let mut clipped = None;
+        let is_dragging = egui::DragAndDrop::payload::<DraggedFiles>(ctx).is_some();
+        let (mods, sec_pressed, interact_pos) = ui.input(|i| {
+            (
+                i.modifiers,
+                i.pointer.button_pressed(egui::PointerButton::Secondary),
+                i.pointer.interact_pos(),
+            )
+        });
+        let mut grid_click = None;
+        let mut right_open: Option<(egui::Pos2, PathBuf)> = None;
         let mut cell_hovered = false;
         let output = area.show_rows(ui, row_h, rows, |ui, range| {
             ui.spacing_mut().item_spacing = egui::vec2(GRID_GAP, GRID_GAP);
@@ -2709,10 +3049,15 @@ impl GeeqApp {
                             self.request_thumbnail(path.clone(), gen);
                         }
                         let (rect, resp) = ui.allocate_exact_size(cell, egui::Sense::click_and_drag());
-                        resp.dnd_set_drag_payload(DraggedFile(path.clone()));
+                        if resp.drag_started() {
+                            egui::DragAndDrop::set_payload(ctx, DraggedFiles(self.drag_payload_for(&path)));
+                        }
                         let painter = ui.painter_at(rect);
-                        let selected = self.selected_index == Some(idx);
-                        if selected {
+                        let is_focused = self.selected_index == Some(idx);
+                        let is_multi = self.multi_selected.contains(&path);
+                        if is_multi {
+                            painter.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(55, 130, 210, 75));
+                        } else if is_focused {
                             painter.rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
                         } else if resp.hovered() {
                             painter.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
@@ -2738,7 +3083,22 @@ impl GeeqApp {
                                 painter.rect_filled(thumb_rect, 2.0, ui.visuals().faint_bg_color);
                             }
                         }
-                        if selected {
+                        if is_multi {
+                            painter.rect_stroke(
+                                rect,
+                                3.0,
+                                egui::Stroke::new(2.0_f32, Color32::from_rgb(95, 180, 245)),
+                                egui::StrokeKind::Inside,
+                            );
+                            if is_focused {
+                                painter.rect_stroke(
+                                    rect.shrink(2.0),
+                                    2.0,
+                                    egui::Stroke::new(1.0_f32, Color32::from_white_alpha(190)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        } else if is_focused {
                             painter.rect_stroke(
                                 rect,
                                 3.0,
@@ -2746,30 +3106,86 @@ impl GeeqApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
+
+                        // Top-left selection check circle (always visible when selected, subtle on hover).
+                        let check_center = thumb_rect.left_top() + egui::vec2(13.0, 13.0);
+                        let check_hit = egui::Rect::from_center_size(check_center, egui::vec2(24.0, 24.0));
+                        let check_hovered = resp.hover_pos().is_some_and(|p| check_hit.contains(p));
+                        if is_multi {
+                            painter.circle_filled(check_center, 8.5, Color32::from_rgb(55, 145, 230));
+                            painter.circle_stroke(check_center, 8.5, egui::Stroke::new(1.5_f32, Color32::WHITE));
+                            let p0 = check_center + egui::vec2(-3.5, 0.2);
+                            let p1 = check_center + egui::vec2(-1.0, 2.8);
+                            let p2 = check_center + egui::vec2(4.0, -2.8);
+                            painter.line_segment([p0, p1], egui::Stroke::new(1.8_f32, Color32::WHITE));
+                            painter.line_segment([p1, p2], egui::Stroke::new(1.8_f32, Color32::WHITE));
+                        } else if resp.hovered() && !is_dragging {
+                            painter.circle_filled(
+                                check_center,
+                                8.5,
+                                Color32::from_black_alpha(if check_hovered { 185 } else { 115 }),
+                            );
+                            painter.circle_stroke(
+                                check_center,
+                                8.5,
+                                egui::Stroke::new(
+                                    1.5_f32,
+                                    Color32::from_white_alpha(if check_hovered { 235 } else { 145 }),
+                                ),
+                            );
+                        }
+
                         if is_video {
                             painter.text(
-                                thumb_rect.left_top() + egui::vec2(4.0, 2.0),
-                                egui::Align2::LEFT_TOP,
+                                thumb_rect.left_bottom() + egui::vec2(4.0, -2.0),
+                                egui::Align2::LEFT_BOTTOM,
                                 "🎬",
                                 egui::FontId::proportional(16.0),
                                 Color32::WHITE,
                             );
                         }
+
+                        // Color-coded label group pills along the top-right corner of the thumbnail.
+                        if let Some(groups) = self.tag_lists.get(&path) {
+                            let font = egui::TextStyle::Small.resolve(ui.style());
+                            let mut x = thumb_rect.right() - 3.0;
+                            let y = thumb_rect.top() + 3.0;
+                            for &g in groups.iter().rev() {
+                                let col = tag_color(g);
+                                let galley = painter.layout_no_wrap(g.to_string(), font.clone(), col);
+                                let pill_w = (galley.size().x + 8.0).max(16.0);
+                                let pill_h = galley.size().y + 2.0;
+                                let pill = egui::Rect::from_min_size(
+                                    egui::pos2(x - pill_w, y),
+                                    egui::vec2(pill_w, pill_h),
+                                );
+                                painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(16, 18, 22, 215));
+                                painter.rect_stroke(
+                                    pill,
+                                    4.0,
+                                    egui::Stroke::new(1.2_f32, col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.galley(
+                                    egui::pos2(pill.center().x - galley.size().x * 0.5, pill.center().y - galley.size().y * 0.5),
+                                    galley,
+                                    col,
+                                );
+                                x = pill.left() - 3.0;
+                            }
+                        }
+
                         let file_name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
                         if show_names {
-                            let label = match self.tag_marks.get(&path) {
-                                Some(marks) => format!("{marks} {file_name}"),
-                                None => file_name,
-                            };
                             let label_rect = egui::Rect::from_min_max(
                                 egui::pos2(rect.min.x + 2.0, rect.max.y - GRID_LABEL_H),
                                 egui::pos2(rect.max.x - 2.0, rect.max.y),
                             );
                             let galley = ui.painter().layout(
-                                label,
+                                file_name,
                                 egui::TextStyle::Small.resolve(ui.style()),
                                 ui.visuals().text_color(),
                                 label_rect.width(),
@@ -2782,24 +3198,23 @@ impl GeeqApp {
                                 ui.visuals().text_color(),
                             );
                         } else {
-                            if let Some(marks) = self.tag_marks.get(&path) {
-                                let galley = painter.layout_no_wrap(
-                                    marks.clone(),
-                                    egui::TextStyle::Small.resolve(ui.style()),
-                                    Color32::WHITE,
-                                );
-                                let badge = egui::Align2::RIGHT_TOP
-                                    .anchor_size(thumb_rect.right_top() + egui::vec2(-3.0, 3.0), galley.size());
-                                painter.rect_filled(badge.expand2(egui::vec2(4.0, 1.0)), 3.0, Color32::from_black_alpha(180));
-                                painter.galley(badge.min, galley, Color32::WHITE);
-                            }
                             resp.clone().on_hover_text(file_name);
                         }
                         if resp.clicked() {
-                            clicked = Some(idx);
+                            let ctrl = mods.command || mods.ctrl;
+                            let hit_check = resp.interact_pointer_pos().is_some_and(|p| check_hit.contains(p));
+                            if mods.shift {
+                                grid_click = Some(GridClick::Range { idx, additive: ctrl });
+                            } else if ctrl || hit_check {
+                                grid_click = Some(GridClick::Toggle(idx));
+                            } else {
+                                grid_click = Some(GridClick::Open(idx));
+                            }
                         }
-                        if resp.secondary_clicked() {
-                            clipped = Some(path);
+                        if resp.hovered() && sec_pressed {
+                            if let Some(pos) = interact_pos {
+                                right_open = Some((pos, path));
+                            }
                         }
                         if resp.hovered() {
                             cell_hovered = true;
@@ -2810,17 +3225,27 @@ impl GeeqApp {
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("geeq_grid_offset"), output.state.offset.y));
 
-        if let Some(idx) = clicked {
-            if self.selected_index != Some(idx) {
-                self.select_index(idx);
+        match grid_click {
+            Some(GridClick::Open(idx)) => {
+                self.clear_multi_selection();
+                self.selection_anchor = Some(idx);
+                if self.selected_index != Some(idx) {
+                    self.select_index(idx);
+                }
+                self.grid_mode = false;
             }
-            self.grid_mode = false;
+            Some(GridClick::Toggle(idx)) => {
+                self.toggle_multi_select(idx, false);
+            }
+            Some(GridClick::Range { idx, additive }) => {
+                self.select_range_to(idx, additive);
+            }
+            None => {}
         }
-        // A right press on a cell toggles group 0 (clipboard), not the radial menu.
-        let right_click_used =
-            clipped.is_some() || (cell_hovered && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)));
-        if let Some(path) = clipped {
-            self.toggle_tag(ctx, 0, path);
+        // A right press on a cell opens the grid group/Move radial (quick click -> group 0, never Delete).
+        let right_click_used = right_open.is_some() || (cell_hovered && sec_pressed);
+        if let Some((pos, path)) = right_open {
+            self.open_file_radial(ctx, pos, path, false);
         }
         right_click_used
     }
@@ -3115,7 +3540,8 @@ impl GeeqApp {
         }
 
         if step != 0 {
-            self.step_selection(step);
+            let (shift, ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+            self.step_selection_with_mods(step, shift, ctrl);
             self.grid_scroll_pending = true;
         }
         if self.nav_held_key.is_some() {
@@ -3535,6 +3961,26 @@ impl eframe::App for GeeqApp {
         self.tick_animation(ctx);
 
         if !ctx.wants_keyboard_input() {
+            let video_enlarged = self.video.as_ref().is_some_and(|v| v.enlarged.is_some());
+            if !self.slideshow
+                && !video_enlarged
+                && !self.multi_selected.is_empty()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.clear_multi_selection();
+            }
+            if !self.slideshow
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+            {
+                self.select_all_files();
+            }
+            if !self.slideshow
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            {
+                if let Some(idx) = self.selected_index {
+                    self.toggle_multi_select(idx, false);
+                }
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::C)) {
                 self.set_compact(!self.compact);
             }
@@ -3555,34 +4001,39 @@ impl eframe::App for GeeqApp {
             if self.grid_mode && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.grid_mode = false;
             }
-            // Number keys toggle looks in filter mode, label groups 0-9 otherwise.
+            // Number keys toggle looks in filter mode, label groups 0-4 otherwise
+            // (acting on all multi-selected files when any are selected).
             if self.filter_mode {
                 for (i, key) in DIGIT_KEYS.iter().enumerate() {
                     if ctx.input(|inp| inp.key_pressed(*key)) {
                         self.toggle_look(i);
                     }
                 }
-            } else if let Some(path) = self.selected_file.clone() {
-                let zoom_reset_wanted = self.zoom > ZOOM_MIN
-                    && self.picture_rect.is_some_and(|r| {
-                        ctx.input(|inp| inp.pointer.hover_pos().is_some_and(|p| r.contains(p)))
-                    });
-                if !zoom_reset_wanted
-                    && ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Num0))
-                {
-                    self.toggle_tag(ctx, 0, path.clone());
-                }
-                for (i, key) in DIGIT_KEYS.iter().take(TAG_COUNT - 1).enumerate() {
-                    if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, *key)) {
-                        self.toggle_tag(ctx, i + 1, path.clone());
+            } else {
+                let targets = self.active_targets();
+                if !targets.is_empty() {
+                    let zoom_reset_wanted = self.zoom > ZOOM_MIN
+                        && self.picture_rect.is_some_and(|r| {
+                            ctx.input(|inp| inp.pointer.hover_pos().is_some_and(|p| r.contains(p)))
+                        });
+                    if !zoom_reset_wanted
+                        && ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Num0))
+                    {
+                        self.toggle_tag_many(ctx, 0, &targets);
+                    }
+                    for (i, key) in DIGIT_KEYS.iter().take(TAG_COUNT - 1).enumerate() {
+                        if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, *key)) {
+                            self.toggle_tag_many(ctx, i + 1, &targets);
+                        }
                     }
                 }
             }
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Backslash)) {
-            if let Some(path) = self.selected_file.clone() {
-                self.toggle_tag(ctx, 0, path);
+            let targets = self.active_targets();
+            if !targets.is_empty() {
+                self.toggle_tag_many(ctx, 0, &targets);
             }
         }
 
@@ -3599,18 +4050,22 @@ impl eframe::App for GeeqApp {
         self.show_drop_targets(ctx);
         self.show_notice(ctx);
 
-        // While a file is being dragged, its name follows the pointer.
-        if let Some(dragged) = egui::DragAndDrop::payload::<DraggedFile>(ctx) {
+        // While files are being dragged, their name or count follows the pointer.
+        if let Some(dragged) = egui::DragAndDrop::payload::<DraggedFiles>(ctx) {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(pos) = ctx.pointer_latest_pos() {
-                let name = dragged.0.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let label = if dragged.0.len() == 1 {
+                    format!("➡ {}", file_name_of(&dragged.0[0]))
+                } else {
+                    format!("➡ {} files", dragged.0.len())
+                };
                 egui::Area::new(egui::Id::new("geeq_drag_ghost"))
                     .order(egui::Order::Tooltip)
                     .fixed_pos(pos + egui::vec2(14.0, 6.0))
                     .interactable(false)
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(format!("➡ {name}"));
+                            ui.label(label);
                         });
                     });
             }
@@ -3884,7 +4339,7 @@ impl eframe::App for GeeqApp {
                                 }
                                 for (label, dir) in targets {
                                     let resp = ui.selectable_label(false, label);
-                                    if resp.dnd_hover_payload::<DraggedFile>().is_some() {
+                                    if resp.dnd_hover_payload::<DraggedFiles>().is_some() {
                                         ui.painter().rect_stroke(
                                             resp.rect,
                                             2.0,
@@ -3892,7 +4347,7 @@ impl eframe::App for GeeqApp {
                                             egui::StrokeKind::Inside,
                                         );
                                     }
-                                    if let Some(dragged) = resp.dnd_release_payload::<DraggedFile>() {
+                                    if let Some(dragged) = resp.dnd_release_payload::<DraggedFiles>() {
                                         dropped = Some((dragged.0.clone(), dir));
                                     } else if resp.clicked() {
                                         self.navigate_to(dir);
@@ -3902,13 +4357,20 @@ impl eframe::App for GeeqApp {
                         );
                     });
 
-                if let Some((file, dir)) = dropped {
-                    self.move_file_to_dir(ctx, file, dir);
+                if let Some((files, dir)) = dropped {
+                    self.move_files_to_dir(ctx, files, dir);
                 }
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(format!("Files ({})", self.files.len()));
+                    if self.multi_selected.is_empty() {
+                        ui.label(format!("Files ({})", self.files.len()));
+                    } else {
+                        ui.colored_label(
+                            Color32::from_rgb(120, 195, 250),
+                            format!("Files ({}/{})", self.multi_selected.len(), self.files.len()),
+                        );
+                    }
                     self.types_menu(ui);
                     if ui
                         .button(format!("⇅ {}", self.sort_by.label()))
@@ -3919,9 +4381,17 @@ impl eframe::App for GeeqApp {
                     }
                 });
 
-                // File list. Right-click a row to add/remove its path in the
-                // clipboard stack (paste into a terminal for cp/mv/etc), or
-                // drag it onto a folder above to move it there.
+                // File list. Click to open, Ctrl+Click / Shift+Click to multi-select,
+                // right-click for groups 0-4 / Delete / Move, or drag onto a folder.
+                let (list_mods, list_sec_pressed, list_interact_pos) = ui.input(|i| {
+                    (
+                        i.modifiers,
+                        i.pointer.button_pressed(egui::PointerButton::Secondary),
+                        i.pointer.interact_pos(),
+                    )
+                });
+                let font_id = egui::TextStyle::Body.resolve(ui.style());
+                let text_color = ui.visuals().text_color();
                 egui::ScrollArea::vertical()
                     .id_salt("files_scroll")
                     .auto_shrink([false, false])
@@ -3935,25 +4405,88 @@ impl eframe::App for GeeqApp {
                                         .map(|n| n.to_string_lossy().to_string())
                                         .unwrap_or_default();
                                     let name = if is_video_file(&file) { format!("🎬 {name}") } else { name };
-                                    let label = match self.tag_marks.get(&file) {
-                                        Some(marks) => format!("{marks} {name}"),
-                                        None => name,
-                                    };
-                                    let is_selected = self.selected_index == Some(idx);
-                                    let resp = ui
-                                        .selectable_label(is_selected, label)
-                                        .on_hover_text("Quick right-click: group 0 (clipboard) · Hold/drag: groups 0-4, far Delete | Move · Drag onto a folder to move")
-                                        .interact(egui::Sense::click_and_drag());
-                                    resp.dnd_set_drag_payload(DraggedFile(file.clone()));
-                                    if resp.clicked() {
-                                        self.select_index(idx);
+                                    let mut job = egui::text::LayoutJob::default();
+                                    if let Some(groups) = self.tag_lists.get(&file) {
+                                        for &g in groups {
+                                            job.append(
+                                                &format!("[{g}]"),
+                                                0.0,
+                                                egui::TextFormat {
+                                                    font_id: font_id.clone(),
+                                                    color: tag_color(g),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        }
+                                        job.append(
+                                            " ",
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id: font_id.clone(),
+                                                color: text_color,
+                                                ..Default::default()
+                                            },
+                                        );
                                     }
-                                    if resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
-                                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                            self.open_file_radial(ctx, pos, file.clone());
+                                    job.append(
+                                        &name,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: font_id.clone(),
+                                            color: text_color,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    let is_focused = self.selected_index == Some(idx);
+                                    let is_multi = self.multi_selected.contains(&file);
+                                    let highlight_row = is_multi || (is_focused && self.multi_selected.is_empty());
+                                    let resp = ui
+                                        .selectable_label(highlight_row, job)
+                                        .on_hover_text("Click: open · Ctrl/Shift+Click: multi-select · Quick right-click: group 0 (clipboard) · Hold/drag: groups 0-4, Delete | Move · Drag to folder")
+                                        .interact(egui::Sense::click_and_drag());
+                                    if is_multi {
+                                        let bar = egui::Rect::from_min_max(
+                                            resp.rect.min,
+                                            egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y),
+                                        );
+                                        ui.painter().rect_filled(bar, 1.0, Color32::from_rgb(95, 180, 245));
+                                        if is_focused {
+                                            ui.painter().rect_stroke(
+                                                resp.rect,
+                                                2.0,
+                                                egui::Stroke::new(1.0_f32, Color32::from_white_alpha(150)),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    } else if is_focused && !self.multi_selected.is_empty() {
+                                        ui.painter().rect_stroke(
+                                            resp.rect,
+                                            2.0,
+                                            egui::Stroke::new(1.0_f32, Color32::from_white_alpha(120)),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if resp.drag_started() {
+                                        egui::DragAndDrop::set_payload(ctx, DraggedFiles(self.drag_payload_for(&file)));
+                                    }
+                                    if resp.clicked() {
+                                        let ctrl = list_mods.command || list_mods.ctrl;
+                                        if list_mods.shift {
+                                            self.select_range_to(idx, ctrl);
+                                        } else if ctrl {
+                                            self.toggle_multi_select(idx, true);
+                                        } else {
+                                            self.clear_multi_selection();
+                                            self.selection_anchor = Some(idx);
+                                            self.select_index(idx);
                                         }
                                     }
-                                    if is_selected && std::mem::take(&mut self.list_scroll_pending) {
+                                    if resp.hovered() && list_sec_pressed {
+                                        if let Some(pos) = list_interact_pos {
+                                            self.open_file_radial(ctx, pos, file.clone(), true);
+                                        }
+                                    }
+                                    if is_focused && std::mem::take(&mut self.list_scroll_pending) {
                                         resp.scroll_to_me(Some(egui::Align::Center));
                                     }
                                 }
@@ -4158,7 +4691,7 @@ const FAR_SPLIT_SLOPE: f32 = 0.267_949_2; // tan(15 deg)
 /// Width of the Move folder column in file-list mode.
 const FILE_MOVE_COL_W: f32 = 240.0;
 
-/// Builds per-file group badges like `"[0]"` or `"[0,3]"` for groups 0-9.
+/// Builds per-file group badges like `"[0]"` or `"[0,3]"` for groups 0-4.
 fn format_tag_marks(tags: &[Vec<PathBuf>; TAG_COUNT]) -> HashMap<PathBuf, String> {
     let mut numbers: HashMap<&PathBuf, Vec<String>> = HashMap::new();
     for (i, list) in tags.iter().enumerate() {
@@ -4170,6 +4703,17 @@ fn format_tag_marks(tags: &[Vec<PathBuf>; TAG_COUNT]) -> HashMap<PathBuf, String
         .into_iter()
         .map(|(path, nums)| (path.clone(), format!("[{}]", nums.join(","))))
         .collect()
+}
+
+/// Builds per-file sorted group indices for color-coded UI badges.
+fn format_tag_lists(tags: &[Vec<PathBuf>; TAG_COUNT]) -> HashMap<PathBuf, Vec<usize>> {
+    let mut map: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (i, list) in tags.iter().enumerate() {
+        for path in list {
+            map.entry(path.clone()).or_default().push(i);
+        }
+    }
+    map
 }
 
 /// Clamps a radial menu's center so a disc of radius `outer` stays on screen.
@@ -4326,27 +4870,29 @@ impl GeeqApp {
         self.close_radial();
     }
 
-    /// The five numbered group slots (0-4) shared by the file-list radial and
-    /// the main image radial's inner ring.
+    /// The five numbered group slots (0-4) shared by the file-list/grid radial
+    /// and the main image radial's inner ring.
     fn radial_tag_items(&self) -> Vec<(RadialAction, String, bool, &'static str)> {
-        let file = self.radial_target();
+        let targets = self.radial_targets();
         let mut items = Vec::with_capacity(TAG_COUNT);
         for (i, list) in self.tags.iter().enumerate() {
-            let on = file.as_ref().is_some_and(|f| list.contains(f));
+            let mem = group_membership(list, &targets);
+            let on = mem == GroupMembership::All;
+            let partial = if mem == GroupMembership::Some { "·" } else { "" };
             let (label, hint) = if i == 0 {
                 let lbl = if list.is_empty() {
-                    "📋0".to_string()
+                    format!("📋0{partial}")
                 } else {
-                    format!("📋0\n({})", list.len())
+                    format!("📋0{partial}\n({})", list.len())
                 };
-                (lbl, "Group 0 (always loaded into clipboard) — toggle this file")
+                (lbl, "Group 0 (always loaded into clipboard) — toggle target file(s)")
             } else {
                 let lbl = if list.is_empty() {
-                    i.to_string()
+                    format!("{i}{partial}")
                 } else {
-                    format!("{i}\n({})", list.len())
+                    format!("{i}{partial}\n({})", list.len())
                 };
-                (lbl, "Toggle this file in this numbered group (copy from the bottom bar)")
+                (lbl, "Toggle target file(s) in this numbered group (copy from the bottom bar)")
             };
             items.push((RadialAction::Tag(i), label, on, hint));
         }
@@ -4399,8 +4945,16 @@ impl GeeqApp {
     /// app (`xdg-open`, e.g. the PDF reader) for the selected file. Waited on
     /// in the background so it isn't left as a zombie.
     fn open_with(&mut self, program: &str, path: Option<PathBuf>) {
-        let Some(path) = path else { return };
-        match std::process::Command::new(program).arg(&path).spawn() {
+        if let Some(path) = path {
+            self.open_with_many(program, &[path]);
+        }
+    }
+
+    fn open_with_many(&mut self, program: &str, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        match std::process::Command::new(program).args(paths).spawn() {
             Ok(mut child) => {
                 thread::spawn(move || child.wait());
             }
@@ -4438,7 +4992,8 @@ impl GeeqApp {
                 return true;
             }
             RadialAction::KdeConnect => {
-                self.open_with("kdeconnect-handler", self.selected_file.clone());
+                let targets = self.active_targets();
+                self.open_with_many("kdeconnect-handler", &targets);
             }
             RadialAction::Player => self.open_with("smplayer", self.video.as_ref().map(|v| v.path.clone())),
             RadialAction::Reader => self.open_with("xdg-open", self.selected_file.clone()),
@@ -4450,8 +5005,9 @@ impl GeeqApp {
                 }
             }
             RadialAction::Tag(i) => {
-                if let Some(file) = self.radial_target() {
-                    self.toggle_tag(ctx, i, file);
+                let targets = self.radial_targets();
+                if !targets.is_empty() {
+                    self.toggle_tag_many(ctx, i, &targets);
                 }
             }
         }
@@ -4481,20 +5037,22 @@ impl GeeqApp {
         }
         let Some(pos) = pos else { return };
         // Dragging the picture (when it isn't zoomed in, so the drag
-        // doesn't pan) carries its file, like a row: the folders show.
+        // doesn't pan) carries its file (or multi-selection if it's part of
+        // one), like a row: the folders show.
         if let (Some(path), Some(o)) = (&self.picture_press, origin) {
             if self.zoom <= ZOOM_MIN && pos.distance(o) > 12.0 && !egui::DragAndDrop::has_any_payload(ctx) && !self.drag_out_started {
-                egui::DragAndDrop::set_payload(ctx, DraggedFile(path.clone()));
+                let payload = self.drag_payload_for(path);
+                egui::DragAndDrop::set_payload(ctx, DraggedFiles(payload));
             }
         }
         if self.drag_out.is_none() || self.drag_out_started || ctx.screen_rect().contains(pos) {
             return;
         }
-        let path = egui::DragAndDrop::payload::<DraggedFile>(ctx)
+        let paths = egui::DragAndDrop::payload::<DraggedFiles>(ctx)
             .map(|d| d.0.clone())
-            .or_else(|| self.picture_press.clone());
-        let (Some(path), Some(dnd)) = (path, &self.drag_out) else { return };
-        if dnd.start(&path) {
+            .or_else(|| self.picture_press.as_deref().map(|p| self.drag_payload_for(p)));
+        let (Some(paths), Some(dnd)) = (paths, &self.drag_out) else { return };
+        if dnd.start(&paths) {
             self.drag_out_started = true;
             self.picture_press = None;
             egui::DragAndDrop::clear_payload(ctx);
@@ -4503,13 +5061,13 @@ impl GeeqApp {
         }
     }
 
-    /// While a file is dragged: the folders one level up (the parent and
+    /// While file(s) are dragged: the folders one level up (the parent and
     /// its other subfolders) along the top of the window as drop targets,
     /// plus the subfolders when the folder panel is hidden. Dropping on one
-    /// moves the file there; past the window edge it still goes to other
+    /// moves the file(s) there; past the window edge they still go to other
     /// apps.
     fn show_drop_targets(&mut self, ctx: &egui::Context) {
-        if egui::DragAndDrop::payload::<DraggedFile>(ctx).is_none() {
+        if egui::DragAndDrop::payload::<DraggedFiles>(ctx).is_none() {
             return;
         }
         let above = self.up_folders();
@@ -4536,10 +5094,10 @@ impl GeeqApp {
                                 for dir in list {
                                     let icon = if Some(&dir) == parent.as_ref() { "⬆" } else { "📁" };
                                     let resp = ui.selectable_label(false, format!("{icon} {}", file_name_of(&dir)));
-                                    if resp.dnd_hover_payload::<DraggedFile>().is_some() {
+                                    if resp.dnd_hover_payload::<DraggedFiles>().is_some() {
                                         ui.painter().rect_stroke(resp.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
                                     }
-                                    if let Some(dragged) = resp.dnd_release_payload::<DraggedFile>() {
+                                    if let Some(dragged) = resp.dnd_release_payload::<DraggedFiles>() {
                                         dropped = Some((dragged.0.clone(), dir));
                                     }
                                 }
@@ -4548,16 +5106,20 @@ impl GeeqApp {
                     });
                 });
             });
-        if let Some((file, dir)) = dropped {
-            self.move_file_to_dir(ctx, file, dir);
+        if let Some((files, dir)) = dropped {
+            self.move_files_to_dir(ctx, files, dir);
         }
     }
 
-    /// "Trash this file? No / Yes", opened by picking Delete. No sits
+    /// "Trash <file or N files>? No / Yes", opened by picking Delete. No sits
     /// under the pointer and Yes off to its right, so a stray click can't
-    /// trash it. Enter is Yes; Esc, No or a click outside is No.
+    /// trash them. Enter is Yes; Esc, No or a click outside is No.
     fn show_delete_confirm(&mut self, ctx: &egui::Context, (enter, esc): (bool, bool)) {
-        let Some((file, at)) = self.confirm_delete.clone() else { return };
+        let Some((files, at)) = self.confirm_delete.clone() else { return };
+        if files.is_empty() {
+            self.confirm_delete = None;
+            return;
+        }
         let mut yes = enter;
         let mut no = esc;
         let screen = ctx.screen_rect();
@@ -4572,22 +5134,42 @@ impl GeeqApp {
                     no = true;
                 }
             });
+        let single = files.len() == 1;
+        let heading = if single {
+            format!("Trash {}?", file_name_of(&files[0]))
+        } else {
+            format!("Trash {} files?", files.len())
+        };
+        let yes_label = if single {
+            "Yes, trash it (Enter)"
+        } else {
+            "Yes, trash them (Enter)"
+        };
         egui::Area::new(egui::Id::new("geeq_confirm_delete"))
             .order(egui::Order::Tooltip)
             .fixed_pos(at - egui::vec2(40.0, 52.0))
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).fill(Color32::from_rgb(40, 30, 30)).show(ui, |ui| {
-                    ui.label(egui::RichText::new(format!("Trash {}?", file_name_of(&file))).strong());
+                    ui.label(egui::RichText::new(heading).strong());
+                    if !single {
+                        ui.add_space(2.0);
+                        for f in files.iter().take(5) {
+                            ui.label(egui::RichText::new(format!("• {}", file_name_of(f))).small().color(Color32::LIGHT_GRAY));
+                        }
+                        if files.len() > 5 {
+                            ui.label(egui::RichText::new(format!("  +{} more", files.len() - 5)).small().color(Color32::GRAY));
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.add_sized([70.0, 26.0], egui::Button::new("No (Esc)")).clicked() {
                             no = true;
                         }
                         ui.add_space(90.0);
-                        let yes_button = egui::Button::new(egui::RichText::new("Yes, trash it (Enter)").color(Color32::WHITE))
+                        let yes_button = egui::Button::new(egui::RichText::new(yes_label).color(Color32::WHITE))
                             .fill(Color32::from_rgb(150, 50, 45));
-                        if ui.add_sized([150.0, 26.0], yes_button).clicked() {
+                        if ui.add_sized([160.0, 26.0], yes_button).clicked() {
                             yes = true;
                         }
                     });
@@ -4595,26 +5177,54 @@ impl GeeqApp {
             });
         if yes {
             self.confirm_delete = None;
-            self.trash_file(ctx, file);
+            self.trash_files(ctx, files);
         } else if no {
             self.confirm_delete = None;
-            self.notice = Some(format!("Not deleted: {}", file_name_of(&file)));
+            let what = if single {
+                file_name_of(&files[0])
+            } else {
+                format!("{} files", files.len())
+            };
+            self.notice = Some(format!("Not deleted: {what}"));
             self.undo = None;
         }
     }
 
     fn has_groups_bar(&self) -> bool {
-        self.tags.iter().any(|t| !t.is_empty()) || self.tag_pull.is_some() || !self.tag_status.is_empty()
+        !self.multi_selected.is_empty()
+            || self.tags.iter().any(|t| !t.is_empty())
+            || self.tag_pull.is_some()
+            || !self.tag_status.is_empty()
     }
 
-    /// Bottom bar for numbered label groups: group 0 (always loaded into the
-    /// clipboard) plus one-click Copy buttons for groups 1-9, Pull RAW and Clear.
+    /// Unified bottom bar:
+    /// - When multiple files are selected: selection count, color-coded label
+    ///   group toggles (0-4), Move…, All, and Clear (Esc).
+    /// - Whenever any numbered group (0-4) has files: group 0 (always loaded
+    ///   into clipboard) and groups 1-4 with Copy, Select-in-folder, Pull RAW,
+    ///   and Clear.
     fn show_groups_bar(&mut self, ctx: &egui::Context) {
         if !self.has_groups_bar() {
             return;
         }
+        enum SelAction {
+            ToggleTag(usize),
+            MoveChoose,
+            SelectAll,
+            ClearSelection,
+        }
+        let mut sel_action: Option<SelAction> = None;
         let mut action: Option<(usize, TagAction)> = None;
-        egui::TopBottomPanel::bottom("groups_bar")
+        let selected_ordered = self.selected_files_ordered();
+        let has_multi = !selected_ordered.is_empty();
+        let has_any_tag = self.tags.iter().any(|t| !t.is_empty());
+        let listed_set: HashSet<&PathBuf> = if has_any_tag {
+            self.files.iter().collect()
+        } else {
+            HashSet::new()
+        };
+
+        let bar_resp = egui::TopBottomPanel::bottom("groups_bar")
             .resizable(false)
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
@@ -4622,10 +5232,97 @@ impl GeeqApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if has_multi {
+                        let count = selected_ordered.len();
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(26, 42, 60))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(80, 155, 220)))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new(format!("{count} selected"))
+                                        .strong()
+                                        .color(Color32::from_rgb(150, 210, 255)),
+                                );
+                                ui.label(egui::RichText::new("· Label:").small().color(Color32::from_gray(185)));
+                                for i in 0..TAG_COUNT {
+                                    let col = tag_color(i);
+                                    let mem = group_membership(&self.tags[i], &selected_ordered);
+                                    let (text, fill, stroke, txt_col) = match mem {
+                                        GroupMembership::All => (
+                                            if i == 0 { "📋0".to_string() } else { format!("{i}") },
+                                            col,
+                                            egui::Stroke::new(1.0_f32, Color32::WHITE),
+                                            Color32::from_rgb(14, 16, 20),
+                                        ),
+                                        GroupMembership::Some => (
+                                            if i == 0 { "📋0·".to_string() } else { format!("{i}·") },
+                                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 45),
+                                            egui::Stroke::new(1.2_f32, col),
+                                            col,
+                                        ),
+                                        GroupMembership::None => (
+                                            if i == 0 { "📋0".to_string() } else { format!("{i}") },
+                                            Color32::from_rgb(34, 42, 54),
+                                            egui::Stroke::new(1.0_f32, Color32::from_gray(75)),
+                                            col,
+                                        ),
+                                    };
+                                    let btn = egui::Button::new(egui::RichText::new(text).strong().color(txt_col))
+                                        .small()
+                                        .fill(fill)
+                                        .stroke(stroke);
+                                    let tip = match mem {
+                                        GroupMembership::All => format!(
+                                            "Remove {count} selected file{} from group {i} (key {i})",
+                                            if count == 1 { "" } else { "s" }
+                                        ),
+                                        GroupMembership::Some => format!(
+                                            "Add remaining selected files to group {i} (key {i})"
+                                        ),
+                                        GroupMembership::None => format!(
+                                            "Add {count} selected file{} to group {i}{} (key {i})",
+                                            if count == 1 { "" } else { "s" },
+                                            if i == 0 { " (clipboard)" } else { "" }
+                                        ),
+                                    };
+                                    if ui.add(btn).on_hover_text(tip).clicked() {
+                                        sel_action = Some(SelAction::ToggleTag(i));
+                                    }
+                                }
+                                ui.add_space(2.0);
+                                if ui
+                                    .small_button("➡ Move…")
+                                    .on_hover_text("Move selected files to a chosen folder (or drag them onto a folder)")
+                                    .clicked()
+                                {
+                                    sel_action = Some(SelAction::MoveChoose);
+                                }
+                                if count < self.files.len()
+                                    && ui
+                                        .small_button("All")
+                                        .on_hover_text("Select all listed files (Ctrl+A)")
+                                        .clicked()
+                                {
+                                    sel_action = Some(SelAction::SelectAll);
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Clear selection (Esc)")
+                                    .clicked()
+                                {
+                                    sel_action = Some(SelAction::ClearSelection);
+                                }
+                            });
+                    }
+
                     for (i, list) in self.tags.iter().enumerate() {
                         if list.is_empty() {
                             continue;
                         }
+                        let in_folder = list.iter().filter(|p| listed_set.contains(p)).count();
                         let mut tip = if i == 0 {
                             format!("Group 0 ({} — always loaded into clipboard)\nClick to copy again", list.len())
                         } else {
@@ -4642,11 +5339,14 @@ impl GeeqApp {
                         if list.len() > 12 {
                             tip.push_str(&format!("\n+{} more", list.len() - 12));
                         }
-                        let (fill, stroke) = if i == 0 {
-                            (Color32::from_rgb(32, 62, 84), egui::Stroke::new(1.0_f32, Color32::from_rgb(95, 175, 225)))
-                        } else {
-                            (Color32::from_rgb(42, 46, 54), egui::Stroke::new(1.0_f32, Color32::from_gray(82)))
-                        };
+                        let col = tag_color(i);
+                        let fill = Color32::from_rgba_unmultiplied(
+                            (col.r() as u16 / 4 + 22) as u8,
+                            (col.g() as u16 / 4 + 22) as u8,
+                            (col.b() as u16 / 4 + 24) as u8,
+                            255,
+                        );
+                        let stroke = egui::Stroke::new(1.0_f32, col);
                         egui::Frame::new()
                             .fill(fill)
                             .stroke(stroke)
@@ -4661,6 +5361,17 @@ impl GeeqApp {
                                 };
                                 if ui.small_button(label).on_hover_text(&tip).clicked() {
                                     action = Some((i, TagAction::Copy));
+                                }
+                                if in_folder > 0
+                                    && ui
+                                        .small_button("Sel")
+                                        .on_hover_text(format!(
+                                            "Select {in_folder} file{} from group {i} in this folder",
+                                            if in_folder == 1 { "" } else { "s" }
+                                        ))
+                                        .clicked()
+                                {
+                                    action = Some((i, TagAction::Select));
                                 }
                                 let idle = self.tag_pull.is_none();
                                 if ui
@@ -4697,6 +5408,20 @@ impl GeeqApp {
                     }
                 });
             });
+
+        self.groups_bar_h = bar_resp.response.rect.height();
+
+        match sel_action {
+            Some(SelAction::ToggleTag(i)) => self.toggle_tag_many(ctx, i, &selected_ordered),
+            Some(SelAction::MoveChoose) => {
+                if let Some(dir) = rfd::FileDialog::new().set_directory(&self.current_dir).pick_folder() {
+                    self.move_files_to_dir(ctx, selected_ordered, dir);
+                }
+            }
+            Some(SelAction::SelectAll) => self.select_all_files(),
+            Some(SelAction::ClearSelection) => self.clear_multi_selection(),
+            None => {}
+        }
         match action {
             Some((i, TagAction::Copy)) => {
                 ctx.copy_text(self.tag_text(i));
@@ -4707,6 +5432,7 @@ impl GeeqApp {
                 ));
                 self.undo = None;
             }
+            Some((i, TagAction::Select)) => self.select_group_in_folder(i),
             Some((i, TagAction::Pull)) => self.start_pull(ctx, i),
             Some((i, TagAction::Clear)) => self.clear_tag(ctx, i),
             Some((_, TagAction::Dismiss)) => self.tag_status.clear(),
@@ -4719,7 +5445,7 @@ impl GeeqApp {
         let Some(text) = self.notice.clone() else { return };
         let mut undo = false;
         let mut dismiss = false;
-        let y_off = if self.has_groups_bar() { -46.0 } else { -10.0 };
+        let y_off = if self.has_groups_bar() { -(self.groups_bar_h + 10.0) } else { -10.0 };
         egui::Area::new(egui::Id::new("geeq_notice"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_off))
@@ -4762,13 +5488,26 @@ impl GeeqApp {
         self.radial_entered_center = false;
         self.radial_quick_eligible = false;
         self.radial_numbers = false;
+        self.radial_allow_delete = false;
         self.radial_file = None;
         self.radial_move = None;
     }
 
-    /// The file the radial's file actions (groups, Delete, Move) act on.
-    fn radial_target(&self) -> Option<PathBuf> {
-        self.radial_file.clone().or_else(|| self.selected_file.clone())
+    /// The file(s) the radial's file actions (groups, Delete, Move) act on:
+    /// if a multi-selected file was right-clicked, all multi-selected files;
+    /// if a non-selected file was right-clicked, just that file; otherwise
+    /// `active_targets()`.
+    fn radial_targets(&self) -> Vec<PathBuf> {
+        if let Some(file) = &self.radial_file {
+            if self.multi_selected.contains(file) {
+                let ordered = self.selected_files_ordered();
+                if !ordered.is_empty() {
+                    return ordered;
+                }
+            }
+            return vec![file.clone()];
+        }
+        self.active_targets()
     }
 
     /// Whether a right-press in the central pane should open the picture radial
@@ -4787,11 +5526,11 @@ impl GeeqApp {
                 .is_some_and(|p| central_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id()))
     }
 
-    /// Opens the file list's radial for `file` at `pos` (a right press on
-    /// its row): empty center dead zone (quick click -> group 0 / clipboard),
-    /// middle ring with numbered groups 0-9, and far outer ring split
-    /// Delete (left) | Move (right).
-    fn open_file_radial(&mut self, ctx: &egui::Context, pos: egui::Pos2, file: PathBuf) {
+    /// Opens the file/grid radial for `file` at `pos`:
+    /// empty center dead zone (quick click -> group 0 / clipboard),
+    /// inner ring with numbered groups 0-4, far right Move arc, and (only when
+    /// `allow_delete` is true, i.e. from the file list) far left Delete arc.
+    fn open_file_radial(&mut self, ctx: &egui::Context, pos: egui::Pos2, file: PathBuf, allow_delete: bool) {
         self.close_radial();
         let outer = FILE_FAR_OUTER + 8.0;
         let clamped = clamp_radial_center(pos, ctx.screen_rect(), outer);
@@ -4803,6 +5542,7 @@ impl GeeqApp {
         self.radial_held = true;
         self.radial_moved = false;
         self.radial_numbers = true;
+        self.radial_allow_delete = allow_delete;
         self.radial_file = Some(file);
         self.radial_opened_at = ctx.input(|i| i.time);
     }
@@ -4826,7 +5566,9 @@ impl GeeqApp {
     ///   sliding back left closes the column.
     fn show_radial(&mut self, ctx: &egui::Context) {
         let Some(raw_center) = self.radial else { return };
-        let target = self.radial_target();
+        let targets = self.radial_targets();
+        let has_target = !targets.is_empty();
+        let allow_delete = self.radial_allow_delete;
         let screen = ctx.screen_rect();
         let file_mode = self.radial_numbers;
         let outer = if file_mode { FILE_FAR_OUTER + 8.0 } else { RADIAL_RING + RADIAL_ITEM + 8.0 };
@@ -4872,7 +5614,7 @@ impl GeeqApp {
                 }
             }
             // Repaint right when the quick-click window expires so the center
-            // cue flips from "0" to "✕" even if the pointer is stationary.
+            // cue flips from "0" to "×" even if the pointer is stationary.
             if file_mode && self.radial_quick_eligible && !self.radial_moved && elapsed < QUICK_CLICK_SECS {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64((QUICK_CLICK_SECS - elapsed).max(0.01)));
             }
@@ -4894,7 +5636,7 @@ impl GeeqApp {
         };
 
         if file_mode {
-            if target.is_none() {
+            if !has_target {
                 self.radial_move = None;
             } else if file_hit == Some(FileRadialHit::Move) {
                 self.radial_move = Some(handle);
@@ -4909,7 +5651,7 @@ impl GeeqApp {
                     self.radial_move = None;
                 }
             }
-        } else if target.is_some() {
+        } else if has_target {
             // Picture radial: far Move slot past the ring, toward the handle.
             if let Some(p) = pointer {
                 let d = p - center;
@@ -4926,16 +5668,17 @@ impl GeeqApp {
         }
 
         let on_delete = file_mode
-            && target.is_some()
+            && allow_delete
+            && has_target
             && self.radial_move.is_none()
             && file_hit == Some(FileRadialHit::Delete);
         let on_move = file_mode
-            && target.is_some()
+            && has_target
             && (self.radial_move.is_some() || file_hit == Some(FileRadialHit::Move));
 
         let items = self.radial_items();
         let n = items.len();
-        let inner_items = if !file_mode && target.is_some() {
+        let inner_items = if !file_mode && has_target {
             self.radial_tag_items()
         } else {
             Vec::new()
@@ -5066,10 +5809,16 @@ impl GeeqApp {
                 for (i, (_, label, on, _)) in items.iter().enumerate() {
                     let angle = slot_angle(i, n);
                     let pos = center + ring_r * egui::vec2(angle.cos(), angle.sin());
-                    let color = if *on {
+                    let color = if file_mode {
+                        if *on {
+                            tag_color(i)
+                        } else if i == 0 {
+                            Color32::from_rgb(200, 235, 255)
+                        } else {
+                            Color32::WHITE
+                        }
+                    } else if *on {
                         Color32::from_rgb(140, 205, 255)
-                    } else if file_mode && i == 0 {
-                        Color32::from_rgb(200, 235, 255)
                     } else {
                         Color32::WHITE
                     };
@@ -5080,7 +5829,7 @@ impl GeeqApp {
                     let angle = slot_angle(i, inner_items.len());
                     let pos = center + FILE_TAG_RING * egui::vec2(angle.cos(), angle.sin());
                     let color = if *on {
-                        Color32::from_rgb(140, 205, 255)
+                        tag_color(i)
                     } else if i == 0 {
                         Color32::from_rgb(200, 235, 255)
                     } else {
@@ -5089,33 +5838,35 @@ impl GeeqApp {
                     label_at(pos, label.clone(), color, 13.0, inner_highlight == Some(i));
                 }
 
-                // File-list FAR ring: Delete (left arc) | Move (right arc).
-                if file_mode && target.is_some() {
+                // File-list/grid FAR ring: Delete (left arc, file list only) | Move (right arc).
+                if file_mode && has_target {
                     let far_mid = (FILE_FAR_INNER + FILE_FAR_OUTER) * 0.5;
-                    // Left arc: Delete (105 deg .. 255 deg).
-                    let del_fill = Color32::from_rgba_unmultiplied(165, 52, 48, if on_delete { 235 } else { 145 });
-                    let del_stroke = if on_delete {
-                        egui::Stroke::new(2.0_f32, Color32::WHITE)
-                    } else {
-                        egui::Stroke::new(1.0_f32, Color32::from_white_alpha(80))
-                    };
-                    paint_arc_band(
-                        painter,
-                        center,
-                        FILE_FAR_INNER,
-                        FILE_FAR_OUTER,
-                        std::f32::consts::FRAC_PI_2 + FAR_SPLIT_RAD,
-                        3.0 * std::f32::consts::FRAC_PI_2 - FAR_SPLIT_RAD,
-                        del_fill,
-                        del_stroke,
-                    );
-                    label_at(
-                        center + egui::vec2(-far_mid, 0.0),
-                        "🗑\nDelete".to_string(),
-                        Color32::WHITE,
-                        13.0,
-                        false,
-                    );
+                    if allow_delete {
+                        // Left arc: Delete (105 deg .. 255 deg).
+                        let del_fill = Color32::from_rgba_unmultiplied(165, 52, 48, if on_delete { 235 } else { 145 });
+                        let del_stroke = if on_delete {
+                            egui::Stroke::new(2.0_f32, Color32::WHITE)
+                        } else {
+                            egui::Stroke::new(1.0_f32, Color32::from_white_alpha(80))
+                        };
+                        paint_arc_band(
+                            painter,
+                            center,
+                            FILE_FAR_INNER,
+                            FILE_FAR_OUTER,
+                            std::f32::consts::FRAC_PI_2 + FAR_SPLIT_RAD,
+                            3.0 * std::f32::consts::FRAC_PI_2 - FAR_SPLIT_RAD,
+                            del_fill,
+                            del_stroke,
+                        );
+                        label_at(
+                            center + egui::vec2(-far_mid, 0.0),
+                            "🗑\nDelete".to_string(),
+                            Color32::WHITE,
+                            13.0,
+                            false,
+                        );
+                    }
 
                     // Right arc: Move (-75 deg .. +75 deg).
                     let mov_fill = Color32::from_rgba_unmultiplied(54, 104, 165, if on_move { 235 } else { 145 });
@@ -5160,7 +5911,7 @@ impl GeeqApp {
                         label_at(handle + egui::vec2(0.0, *off), label.clone(), color, 13.0, lit);
                     }
                     label_at(handle, "📂 Choose folder…".to_string(), Color32::from_rgb(255, 210, 120), 14.0, matches!(move_pick, Some(None)));
-                } else if !file_mode && target.is_some() {
+                } else if !file_mode && has_target {
                     // A faint spoke out to the far Move slot.
                     let from = center + egui::vec2(move_side * (RADIAL_RING + RADIAL_ITEM + 4.0), 0.0);
                     let to = handle - egui::vec2(move_side * 30.0, 0.0);
@@ -5182,8 +5933,33 @@ impl GeeqApp {
                     label_at(handle, "➡ Move…".to_string(), Color32::from_rgb(255, 210, 120), 14.0, matches!(move_pick, Some(None)));
                 }
 
+                // Multi-file badge when acting on > 1 selected file.
+                if targets.len() > 1 {
+                    let badge_text = format!("{} files", targets.len());
+                    let galley = painter.layout_no_wrap(
+                        badge_text,
+                        egui::FontId::proportional(11.0),
+                        Color32::from_rgb(160, 220, 255),
+                    );
+                    let badge_y = if file_mode {
+                        -(FILE_RING_OUTER + 14.0)
+                    } else {
+                        -(RADIAL_RING + RADIAL_ITEM + 14.0)
+                    };
+                    let badge_pos = center + egui::vec2(0.0, badge_y);
+                    let rect = egui::Align2::CENTER_CENTER.anchor_size(badge_pos, galley.size());
+                    painter.rect_filled(rect.expand2(egui::vec2(6.0, 2.0)), 8.0, Color32::from_rgba_unmultiplied(24, 46, 70, 225));
+                    painter.rect_stroke(
+                        rect.expand2(egui::vec2(6.0, 2.0)),
+                        8.0,
+                        egui::Stroke::new(1.0_f32, Color32::from_rgb(95, 180, 245)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(rect.min, galley, Color32::from_rgb(160, 220, 255));
+                }
+
                 // Center badge: shows "0" during the quick-click window in file mode,
-                // then "✕" (safe neutral zone / cancel).
+                // then "×" (safe neutral zone / cancel).
                 if in_quick_window {
                     painter.circle_filled(center, 13.0, Color32::from_rgba_unmultiplied(35, 95, 130, 225));
                     painter.circle_stroke(center, 13.0, egui::Stroke::new(1.5_f32, Color32::from_rgb(140, 210, 255)));
@@ -5197,8 +5973,13 @@ impl GeeqApp {
                 // In the Move picker, its hint goes along the top, clear of
                 // the folder column.
                 if self.radial_move.is_some() {
+                    let what = if targets.len() == 1 {
+                        "the file".to_string()
+                    } else {
+                        format!("{} files", targets.len())
+                    };
                     let galley = painter.layout_no_wrap(
-                        "Up: folders a level up · Down: subfolders · release on one to move the file there".to_string(),
+                        format!("Up: folders a level up · Down: subfolders · release on one to move {what} there"),
                         egui::FontId::proportional(12.0),
                         Color32::WHITE,
                     );
@@ -5210,16 +5991,32 @@ impl GeeqApp {
                 }
 
                 // What the highlighted slot does, under (or above) the ring.
+                let prefix = if targets.len() > 1 {
+                    format!("{} files · ", targets.len())
+                } else {
+                    String::new()
+                };
                 let hint = match (inner_highlight, highlight) {
-                    (Some(i), _) => Some(inner_items[i].3.to_string()),
-                    (_, Some(i)) => Some(items[i].3.to_string()),
-                    (None, None) if on_delete => Some("Move this file to the trash (asks first; Undo or Ctrl+Z brings it back)".to_string()),
-                    (None, None) if in_quick_window => {
-                        Some("Quick click: group 0 (clipboard) · Drag out: groups 0-4 · Far ring: Delete | Move".to_string())
+                    (Some(i), _) => Some(format!("{prefix}{}", inner_items[i].3)),
+                    (_, Some(i)) => Some(if file_mode { format!("{prefix}{}", items[i].3) } else { items[i].3.to_string() }),
+                    (None, None) if on_delete => {
+                        let what = if targets.len() == 1 {
+                            "this file".to_string()
+                        } else {
+                            format!("{} files", targets.len())
+                        };
+                        Some(format!("Move {what} to the trash (asks first; Undo or Ctrl+Z brings them back)"))
                     }
-                    (None, None) if file_mode && self.radial_move.is_none() => {
-                        Some("Inner ring: groups 0-4 · Far ring: Delete (left) | Move (right)".to_string())
-                    }
+                    (None, None) if in_quick_window => Some(if allow_delete {
+                        format!("{prefix}Quick click: group 0 (clipboard) · Drag out: groups 0-4 · Far ring: Delete | Move")
+                    } else {
+                        format!("{prefix}Quick click: group 0 (clipboard) · Drag out: groups 0-4 · Far right: Move")
+                    }),
+                    (None, None) if file_mode && self.radial_move.is_none() => Some(if allow_delete {
+                        format!("{prefix}Inner ring: groups 0-4 · Far ring: Delete (left) | Move (right)")
+                    } else {
+                        format!("{prefix}Inner ring: groups 0-4 · Far right: Move")
+                    }),
                     (None, None) => None,
                 };
                 if let Some(hint) = hint {
@@ -5243,7 +6040,7 @@ impl GeeqApp {
             let in_ring = p.distance(center) <= outer;
             let in_move_col = self.radial_move.is_some()
                 && (p.x - handle.x).abs() <= move_col_half_w + 10.0;
-            let in_pic_handle = !file_mode && target.is_some() && p.distance(handle) <= 60.0;
+            let in_pic_handle = !file_mode && has_target && p.distance(handle) <= 60.0;
             !in_ring && !in_move_col && !in_pic_handle
         };
         let (sec_released, sec_pressed, prim_clicked, pressed_outside) = ctx.input(|i| {
@@ -5313,23 +6110,23 @@ impl GeeqApp {
                 }
             }
             Some(Pick::MoveTo(dir)) => {
-                if let Some(file) = target {
-                    self.move_file_to_dir(ctx, file, dir);
+                if !targets.is_empty() {
+                    self.move_files_to_dir(ctx, targets, dir);
                 }
                 close = true;
             }
             Some(Pick::Delete) => {
-                // Only the confirm's Yes trashes it.
-                if let (Some(file), Some(at)) = (target.clone(), pointer) {
-                    self.confirm_delete = Some((file, at));
+                // Only the confirm's Yes trashes them.
+                if let (false, Some(at)) = (targets.is_empty(), pointer) {
+                    self.confirm_delete = Some((targets, at));
                 }
                 close = true;
             }
             Some(Pick::ChooseFolder) => {
                 self.close_radial();
-                if let Some(file) = target {
+                if !targets.is_empty() {
                     if let Some(dir) = rfd::FileDialog::new().set_directory(&self.current_dir).pick_folder() {
-                        self.move_file_to_dir(ctx, file, dir);
+                        self.move_files_to_dir(ctx, targets, dir);
                     }
                 }
             }
@@ -6919,6 +7716,201 @@ mod info_band_tests {
             app.caption_text().as_deref(),
             Some("photo.jpg   1/1   4592x3448   4.0 KB   2026-09-09 16:01   150%")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod multiselect_tests {
+    use super::*;
+
+    fn test_app(name: &str, count: usize) -> (PathBuf, GeeqApp) {
+        let dir = std::env::temp_dir().join(format!("geeq-ms-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..count {
+            fs::write(dir.join(format!("img_{i:02}.jpg")), format!("data-{i}")).unwrap();
+        }
+        let mut app = GeeqApp::new(Some(dir.clone()), false, "geeq");
+        app.show_images = true;
+        app.sort_by = SortBy::Name;
+        app.rescan_dir();
+        if !app.files.is_empty() {
+            app.open_index(0);
+        }
+        (dir, app)
+    }
+
+    #[test]
+    fn toggle_and_range_selection_follow_file_order() {
+        let (dir, mut app) = test_app("sel", 6);
+        assert_eq!(app.files.len(), 6);
+        assert!(app.multi_selected.is_empty());
+
+        // File-list Ctrl+Click (seed_current=true) seeds currently open file 0 + file 3.
+        app.toggle_multi_select(3, true);
+        assert_eq!(app.selected_files_ordered(), vec![app.files[0].clone(), app.files[3].clone()]);
+        assert_eq!(app.selection_anchor, Some(3));
+
+        // Unchecking file 3 leaves file 0.
+        app.toggle_multi_select(3, true);
+        assert_eq!(app.selected_files_ordered(), vec![app.files[0].clone()]);
+
+        // Grid-style toggle (seed_current=false) from empty does not pull in auto-focused file 0.
+        app.clear_multi_selection();
+        app.open_index(0);
+        app.toggle_multi_select(4, false);
+        assert_eq!(app.selected_files_ordered(), vec![app.files[4].clone()]);
+
+        // Reverse Shift+Click from anchor 4 back to 2 selects 2, 3, 4 in display order.
+        app.select_range_to(2, false);
+        assert_eq!(
+            app.selected_files_ordered(),
+            vec![app.files[2].clone(), app.files[3].clone(), app.files[4].clone()]
+        );
+
+        // Additive Shift+Ctrl+Click adds range without clearing prior selection.
+        app.selection_anchor = Some(0);
+        app.select_range_to(1, true);
+        assert_eq!(
+            app.selected_files_ordered(),
+            vec![
+                app.files[0].clone(),
+                app.files[1].clone(),
+                app.files[2].clone(),
+                app.files[3].clone(),
+                app.files[4].clone(),
+            ]
+        );
+
+        // Ctrl+A selects all; Esc clears.
+        app.select_all_files();
+        assert_eq!(app.selected_files_ordered().len(), 6);
+        app.clear_multi_selection();
+        assert!(app.multi_selected.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shift_and_ctrl_arrow_navigation_behaves_cleanly() {
+        let (dir, mut app) = test_app("nav", 5);
+        app.open_index(1);
+        app.selection_anchor = Some(1);
+
+        // Shift+Down extends 1..=2 then 1..=3.
+        app.step_selection_with_mods(1, true, false);
+        app.step_selection_with_mods(1, true, false);
+        assert_eq!(
+            app.selected_files_ordered(),
+            vec![app.files[1].clone(), app.files[2].clone(), app.files[3].clone()]
+        );
+
+        // Shift+Up shrinks back to 1..=2.
+        app.step_selection_with_mods(-1, true, false);
+        assert_eq!(
+            app.selected_files_ordered(),
+            vec![app.files[1].clone(), app.files[2].clone()]
+        );
+
+        // Ctrl+Down moves focus to 3 without clearing multi_selected.
+        app.step_selection_with_mods(1, false, true);
+        assert_eq!(app.selected_index, Some(3));
+        assert_eq!(
+            app.selected_files_ordered(),
+            vec![app.files[1].clone(), app.files[2].clone()]
+        );
+
+        // Plain Down clears multi_selected and focuses 4.
+        app.step_selection_with_mods(1, false, false);
+        assert_eq!(app.selected_index, Some(4));
+        assert!(app.multi_selected.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_batch_labeling_completes_partial_then_removes_all() {
+        let (dir, mut app) = test_app("label", 4);
+        let ctx = egui::Context::default();
+        let f0 = app.files[0].clone();
+        let f1 = app.files[1].clone();
+        let f2 = app.files[2].clone();
+
+        // Pre-tag f0 in group 2.
+        app.toggle_tag_many(&ctx, 2, &[f0.clone()]);
+        assert_eq!(group_membership(&app.tags[2], &[f0.clone(), f1.clone(), f2.clone()]), GroupMembership::Some);
+
+        // Batch toggle [f0, f1, f2] into group 2: adds missing f1, f2 without duplicating f0.
+        app.toggle_tag_many(&ctx, 2, &[f0.clone(), f1.clone(), f2.clone()]);
+        assert_eq!(app.tags[2], vec![f0.clone(), f1.clone(), f2.clone()]);
+        assert_eq!(group_membership(&app.tags[2], &[f0.clone(), f1.clone(), f2.clone()]), GroupMembership::All);
+        assert_eq!(app.tag_lists.get(&f1), Some(&vec![2]));
+        assert_eq!(app.tag_marks.get(&f1).map(String::as_str), Some("[2]"));
+
+        // Second batch toggle removes all three cleanly.
+        app.toggle_tag_many(&ctx, 2, &[f0.clone(), f1.clone(), f2.clone()]);
+        assert!(app.tags[2].is_empty());
+        assert_eq!(group_membership(&app.tags[2], &[f0, f1, f2]), GroupMembership::None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radial_targets_and_grid_delete_guard() {
+        let (dir, mut app) = test_app("radial", 4);
+        let ctx = egui::Context::default();
+        app.select_range_to(2, false); // selects 0, 1, 2
+
+        // Right-clicking a selected file targets all 3 selected files.
+        app.open_file_radial(&ctx, egui::pos2(300.0, 300.0), app.files[1].clone(), true);
+        assert!(app.radial_allow_delete);
+        assert_eq!(app.radial_targets(), vec![app.files[0].clone(), app.files[1].clone(), app.files[2].clone()]);
+
+        // Right-clicking an unselected file targets ONLY that file.
+        app.open_file_radial(&ctx, egui::pos2(300.0, 300.0), app.files[3].clone(), false);
+        assert!(!app.radial_allow_delete);
+        assert_eq!(app.radial_targets(), vec![app.files[3].clone()]);
+
+        // Select group in folder selects only files in current folder.
+        let external = PathBuf::from("/nonexistent/other.jpg");
+        app.toggle_tag_many(&ctx, 1, &[app.files[1].clone(), external, app.files[3].clone()]);
+        app.select_group_in_folder(1);
+        assert_eq!(app.selected_files_ordered(), vec![app.files[1].clone(), app.files[3].clone()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_move_skips_clashes_updates_tags_and_undoes_whole_batch() {
+        let (dir, mut app) = test_app("move", 4);
+        let dest = dir.join("sub");
+        fs::create_dir_all(&dest).unwrap();
+        // Create a name clash for img_01.jpg in dest.
+        fs::write(dest.join("img_01.jpg"), b"existing").unwrap();
+
+        let ctx = egui::Context::default();
+        let f0 = app.files[0].clone();
+        let f1 = app.files[1].clone();
+        let f2 = app.files[2].clone();
+        app.toggle_tag_many(&ctx, 3, &[f0.clone(), f2.clone()]);
+        app.select_range_to(2, false); // 0, 1, 2
+
+        app.move_files_to_dir(&ctx, app.selected_files_ordered(), dest.clone());
+        // f0 and f2 moved; f1 clashed and stayed untouched; existing file untouched.
+        assert!(!f0.exists() && dest.join("img_00.jpg").exists());
+        assert!(f1.exists() && fs::read(dest.join("img_01.jpg")).unwrap() == b"existing");
+        assert!(!f2.exists() && dest.join("img_02.jpg").exists());
+        assert_eq!(app.tags[3], vec![dest.join("img_00.jpg"), dest.join("img_02.jpg")]);
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("Moved 2 files") && n.contains("1 skipped")));
+
+        // Single Ctrl+Z undo restores both moved files and updates group 3 back.
+        app.undo_last(&ctx);
+        assert!(f0.exists() && !dest.join("img_00.jpg").exists());
+        assert!(f2.exists() && !dest.join("img_02.jpg").exists());
+        assert_eq!(app.tags[3], vec![f0.clone(), f2.clone()]);
+        assert_eq!(app.selected_files_ordered(), vec![f0, f2]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -80,15 +80,18 @@ impl DragOut {
         Some(Self { conn, qh, manager, device, surface, serial })
     }
 
-    /// Starts dragging `path` to other apps. Only works while the button
+    /// Starts dragging `paths` to other apps. Only works while the button
     /// that went down on geeq's window is still held. Whether it started.
-    pub fn start(&self, path: &Path) -> bool {
+    pub fn start(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
         let serial = self.serial.load(Ordering::Relaxed);
         if serial == 0 {
             return false;
         }
-        let source = self.manager.create_data_source(&self.qh, path.to_path_buf());
-        for mime in offered_mimes(path) {
+        let source = self.manager.create_data_source(&self.qh, paths.to_vec());
+        for mime in offered_mimes(paths) {
             source.offer(mime.to_string());
         }
         if source.version() >= 3 {
@@ -100,12 +103,14 @@ impl DragOut {
     }
 }
 
-/// The formats a dragged file is offered in: a file reference first, then
-/// its path as text, then (for images) the picture itself.
-fn offered_mimes(path: &Path) -> Vec<&'static str> {
+/// The formats dragged files are offered in: a file reference list first,
+/// then paths as text, then (for a single image) the picture itself.
+fn offered_mimes(paths: &[PathBuf]) -> Vec<&'static str> {
     let mut mimes = vec!["text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
-    if let Some(image) = image_mime(path) {
-        mimes.push(image);
+    if let [only] = paths {
+        if let Some(image) = image_mime(only) {
+            mimes.push(image);
+        }
     }
     mimes
 }
@@ -140,13 +145,30 @@ pub fn file_uri(path: &Path) -> String {
 }
 
 /// The bytes sent for `mime`.
-fn payload(path: &Path, mime: &str) -> std::io::Result<Vec<u8>> {
+fn payload(paths: &[PathBuf], mime: &str) -> std::io::Result<Vec<u8>> {
     match mime {
-        "text/uri-list" => Ok(format!("{}\r\n", file_uri(path)).into_bytes()),
-        m if m.starts_with("image/") => std::fs::read(path),
+        "text/uri-list" => {
+            let mut out = String::new();
+            for p in paths {
+                out.push_str(&file_uri(p));
+                out.push_str("\r\n");
+            }
+            Ok(out.into_bytes())
+        }
+        m if m.starts_with("image/") => match paths {
+            [only] => std::fs::read(only),
+            _ => Ok(Vec::new()),
+        },
         _ => {
             use std::os::unix::ffi::OsStrExt;
-            Ok(path.as_os_str().as_bytes().to_vec())
+            let mut out = Vec::new();
+            for (i, p) in paths.iter().enumerate() {
+                if i > 0 {
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(p.as_os_str().as_bytes());
+            }
+            Ok(out)
         }
     }
 }
@@ -219,14 +241,14 @@ impl Dispatch<WlDataOffer, ()> for State {
     fn event(_: &mut Self, _: &WlDataOffer, _: <WlDataOffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-impl Dispatch<WlDataSource, PathBuf> for State {
-    fn event(_: &mut Self, source: &WlDataSource, event: wl_data_source::Event, path: &PathBuf, _: &Connection, _: &QueueHandle<Self>) {
+impl Dispatch<WlDataSource, Vec<PathBuf>> for State {
+    fn event(_: &mut Self, source: &WlDataSource, event: wl_data_source::Event, paths: &Vec<PathBuf>, _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 // Write off-thread: a slow reader must not stall the queue.
-                let path = path.clone();
+                let paths = paths.clone();
                 std::thread::spawn(move || {
-                    if let Ok(bytes) = payload(&path, &mime_type) {
+                    if let Ok(bytes) = payload(&paths, &mime_type) {
                         let _ = std::fs::File::from(fd).write_all(&bytes);
                     }
                 });
@@ -248,8 +270,25 @@ mod tests {
 
     #[test]
     fn images_also_offer_their_bytes() {
-        assert!(offered_mimes(Path::new("/x/p.JPG")).contains(&"image/jpeg"));
-        assert!(!offered_mimes(Path::new("/x/v.mp4")).iter().any(|m| m.starts_with("image/")));
-        assert_eq!(payload(Path::new("/x/p q.png"), "text/uri-list").unwrap(), b"file:///x/p%20q.png\r\n");
+        let jpg = vec![PathBuf::from("/x/p.JPG")];
+        let vid = vec![PathBuf::from("/x/v.mp4")];
+        let png = vec![PathBuf::from("/x/p q.png")];
+        assert!(offered_mimes(&jpg).contains(&"image/jpeg"));
+        assert!(!offered_mimes(&vid).iter().any(|m| m.starts_with("image/")));
+        assert_eq!(payload(&png, "text/uri-list").unwrap(), b"file:///x/p%20q.png\r\n");
+    }
+
+    #[test]
+    fn multi_file_drag_offers_uri_list_and_newline_paths() {
+        let paths = vec![PathBuf::from("/x/a 1.jpg"), PathBuf::from("/x/b.jpg")];
+        assert!(!offered_mimes(&paths).iter().any(|m| m.starts_with("image/")));
+        assert_eq!(
+            payload(&paths, "text/uri-list").unwrap(),
+            b"file:///x/a%201.jpg\r\nfile:///x/b.jpg\r\n"
+        );
+        assert_eq!(
+            payload(&paths, "text/plain").unwrap(),
+            b"/x/a 1.jpg\n/x/b.jpg"
+        );
     }
 }
