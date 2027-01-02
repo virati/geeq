@@ -499,6 +499,96 @@ fn save_sort_by(v: SortBy) {
     let _ = fs::write(path, format!("{}\n", v.label()));
 }
 
+/// Optional grouping in the Files panel: flat list, or grouped by Year / Month
+/// from each file's last-modified timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupBy {
+    None,
+    Year,
+    Month,
+}
+
+impl GroupBy {
+    fn next(self) -> Self {
+        match self {
+            GroupBy::None => GroupBy::Year,
+            GroupBy::Year => GroupBy::Month,
+            GroupBy::Month => GroupBy::None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            GroupBy::None => "off",
+            GroupBy::Year => "year",
+            GroupBy::Month => "month",
+        }
+    }
+}
+
+fn load_group_by() -> GroupBy {
+    match config_file("group_by.txt").and_then(|f| fs::read_to_string(f).ok()).as_deref().map(str::trim) {
+        Some("year") => GroupBy::Year,
+        Some("month") => GroupBy::Month,
+        _ => GroupBy::None,
+    }
+}
+
+fn save_group_by(v: GroupBy) {
+    let Some(path) = config_file("group_by.txt") else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, format!("{}\n", v.label()));
+}
+
+fn load_show_hidden_folders() -> bool {
+    config_file("show_hidden_folders.txt")
+        .and_then(|f| fs::read_to_string(f).ok())
+        .is_some_and(|t| t.trim() == "1")
+}
+
+fn save_show_hidden_folders(on: bool) {
+    let Some(path) = config_file("show_hidden_folders.txt") else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, if on { "1\n" } else { "0\n" });
+}
+
+fn file_group_key(path: &Path, group_by: GroupBy) -> (Option<(i32, u32)>, String) {
+    use chrono::Datelike;
+    let local = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(system_time_to_utc)
+        .map(|u| u.with_timezone(&chrono::Local));
+    match (group_by, local) {
+        (GroupBy::Year, Some(dt)) => {
+            let y = dt.year();
+            (Some((y, 0)), format!("{y:04}"))
+        }
+        (GroupBy::Month, Some(dt)) => {
+            let (y, m) = (dt.year(), dt.month());
+            (Some((y, m)), dt.format("%Y-%m (%b)").to_string())
+        }
+        _ => (None, "Unknown date".to_string()),
+    }
+}
+
+/// Contiguous `(label, start, end)` spans of identical group labels.
+fn group_ranges(labels: &[String]) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        if let Some(last) = out.last_mut().filter(|(l, _, _)| l == label) {
+            last.2 = i + 1;
+        } else {
+            out.push((label.clone(), i, i + 1));
+        }
+    }
+    out
+}
+
 fn load_grid_min_size() -> f32 {
     config_file("grid_min_size.txt")
         .and_then(|f| fs::read_to_string(f).ok())
@@ -1041,6 +1131,7 @@ struct GeeqApp {
     nav_held_key: Option<egui::Key>,
     nav_next_repeat_at: f64,
     show_options: bool,
+    show_hidden_folders: bool,
     show_hidden: bool,
     show_info_panel: bool,
     zoom: f32,
@@ -1195,6 +1286,9 @@ struct GeeqApp {
     show_pdfs: bool,
     show_raws: bool,
     sort_by: SortBy,
+    group_by: GroupBy,
+    /// Group label for each entry in `files` when `group_by != GroupBy::None`.
+    file_groups: Vec<String>,
     video: Option<VideoView>,
     video_tx: mpsc::Sender<VideoMsg>,
     video_rx: mpsc::Receiver<VideoMsg>,
@@ -1289,6 +1383,7 @@ impl GeeqApp {
             nav_held_key: None,
             nav_next_repeat_at: 0.0,
             show_options: false,
+            show_hidden_folders: load_show_hidden_folders(),
             show_hidden: false,
             show_info_panel: photo,
             zoom: 1.0,
@@ -1365,6 +1460,8 @@ impl GeeqApp {
             show_pdfs: if video_mode { false } else { load_shown(SHOW_PDFS_FILE) },
             show_raws: if video_mode { false } else { load_shown(SHOW_RAWS_FILE) },
             sort_by: load_sort_by(),
+            group_by: load_group_by(),
+            file_groups: Vec::new(),
             video: None,
             video_tx,
             video_rx,
@@ -1496,12 +1593,12 @@ impl GeeqApp {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if !self.show_hidden && Self::is_hidden(&path) {
-                continue;
-            }
+            let hidden = Self::is_hidden(&path);
             if path.is_dir() {
-                self.subdirs.push(path);
-            } else if self.lists_file(&path) {
+                if !hidden || self.show_hidden_folders {
+                    self.subdirs.push(path);
+                }
+            } else if (!hidden || self.show_hidden) && self.lists_file(&path) {
                 self.files.push(path);
             }
         }
@@ -1519,6 +1616,27 @@ impl GeeqApp {
             SortBy::Size => self.files.sort_by_cached_key(|p| {
                 std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             }),
+        }
+        self.file_groups.clear();
+        if self.group_by != GroupBy::None {
+            let group_by = self.group_by;
+            let mut keyed: Vec<(Option<(i32, u32)>, String, PathBuf)> = self
+                .files
+                .drain(..)
+                .map(|p| {
+                    let (key, label) = file_group_key(&p, group_by);
+                    (key, label, p)
+                })
+                .collect();
+            // Stable sort by newest group first (unknown date last), keeping
+            // the active sort_by order inside each group.
+            keyed.sort_by(|a, b| b.0.cmp(&a.0));
+            self.files.reserve(keyed.len());
+            self.file_groups.reserve(keyed.len());
+            for (_, label, path) in keyed {
+                self.files.push(path);
+                self.file_groups.push(label);
+            }
         }
 
         self.path_input = self.current_dir.display().to_string();
@@ -1607,7 +1725,7 @@ impl GeeqApp {
     /// Folders one level up (parent, then siblings), cached per folder.
     fn up_folders(&mut self) -> Vec<PathBuf> {
         if self.folders_above.as_ref().is_none_or(|(dir, _)| *dir != self.current_dir) {
-            let list = folders_above(&self.current_dir, self.show_hidden);
+            let list = folders_above(&self.current_dir, self.show_hidden_folders);
             self.folders_above = Some((self.current_dir.clone(), list));
         }
         self.folders_above.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
@@ -1949,6 +2067,118 @@ impl GeeqApp {
         self.rescan_dir();
         self.list_scroll_pending = true;
         self.grid_scroll_pending = true;
+    }
+
+    /// Cycles Files-panel grouping: off → year → month → off.
+    fn cycle_group_by(&mut self) {
+        self.group_by = self.group_by.next();
+        save_group_by(self.group_by);
+        self.rescan_dir();
+        self.list_scroll_pending = true;
+        self.grid_scroll_pending = true;
+    }
+
+    fn draw_file_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        idx: usize,
+        file: PathBuf,
+        font_id: &egui::FontId,
+        text_color: Color32,
+        list_mods: egui::Modifiers,
+        list_sec_pressed: bool,
+        list_interact_pos: Option<egui::Pos2>,
+    ) {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let name = if is_video_file(&file) { format!("🎬 {name}") } else { name };
+        let mut job = egui::text::LayoutJob::default();
+        if let Some(groups) = self.tag_lists.get(&file) {
+            for &g in groups {
+                job.append(
+                    &format!("[{g}]"),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_id.clone(),
+                        color: tag_color(g),
+                        ..Default::default()
+                    },
+                );
+            }
+            job.append(
+                " ",
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: text_color,
+                    ..Default::default()
+                },
+            );
+        }
+        job.append(
+            &name,
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color: text_color,
+                ..Default::default()
+            },
+        );
+        let is_focused = self.selected_index == Some(idx);
+        let is_multi = self.multi_selected.contains(&file);
+        let highlight_row = is_multi || (is_focused && self.multi_selected.is_empty());
+        let resp = ui
+            .selectable_label(highlight_row, job)
+            .on_hover_text("Click: open · Ctrl/Shift+Click: multi-select · Quick right-click: group 0 (clipboard) · Hold/drag: groups 0-4, Delete | Move · Drag to folder")
+            .interact(egui::Sense::click_and_drag());
+        if is_multi {
+            let bar = egui::Rect::from_min_max(
+                resp.rect.min,
+                egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y),
+            );
+            ui.painter().rect_filled(bar, 1.0, Color32::from_rgb(95, 180, 245));
+            if is_focused {
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    2.0,
+                    egui::Stroke::new(1.0_f32, Color32::from_white_alpha(150)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        } else if is_focused && !self.multi_selected.is_empty() {
+            ui.painter().rect_stroke(
+                resp.rect,
+                2.0,
+                egui::Stroke::new(1.0_f32, Color32::from_white_alpha(120)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if resp.drag_started() {
+            egui::DragAndDrop::set_payload(ctx, DraggedFiles(self.drag_payload_for(&file)));
+        }
+        if resp.clicked() {
+            let ctrl = list_mods.command || list_mods.ctrl;
+            if list_mods.shift {
+                self.select_range_to(idx, ctrl);
+            } else if ctrl {
+                self.toggle_multi_select(idx, true);
+            } else {
+                self.clear_multi_selection();
+                self.selection_anchor = Some(idx);
+                self.select_index(idx);
+            }
+        }
+        if resp.hovered() && list_sec_pressed {
+            if let Some(pos) = list_interact_pos {
+                self.open_file_radial(ctx, pos, file, true);
+            }
+        }
+        if is_focused && std::mem::take(&mut self.list_scroll_pending) {
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
     }
 
     /// Re-lists after any filetype visibility/loading setting changes.
@@ -4113,7 +4343,11 @@ impl eframe::App for GeeqApp {
             .show_animated(ctx, self.show_options, |ui| {
                 ui.heading("Options");
                 ui.separator();
-                if ui.checkbox(&mut self.show_hidden, "Show hidden folders/files").changed() {
+                if ui.checkbox(&mut self.show_hidden_folders, "Show hidden folders").changed() {
+                    save_show_hidden_folders(self.show_hidden_folders);
+                    self.rescan_dir();
+                }
+                if ui.checkbox(&mut self.show_hidden, "Show hidden files").changed() {
                     self.rescan_dir();
                     self.spawn_dir_scans();
                 }
@@ -4362,7 +4596,7 @@ impl eframe::App for GeeqApp {
                 }
 
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if self.multi_selected.is_empty() {
                         ui.label(format!("Files ({})", self.files.len()));
                     } else {
@@ -4378,6 +4612,18 @@ impl eframe::App for GeeqApp {
                         .clicked()
                     {
                         self.cycle_sort();
+                    }
+                    let group_label = match self.group_by {
+                        GroupBy::None => "⊞ Group".to_string(),
+                        GroupBy::Year => "⊞ Year".to_string(),
+                        GroupBy::Month => "⊞ Month".to_string(),
+                    };
+                    if ui
+                        .add(egui::Button::new(group_label).selected(self.group_by != GroupBy::None))
+                        .on_hover_text("Group files by modified date: off → year → month")
+                        .clicked()
+                    {
+                        self.cycle_group_by();
                     }
                 });
 
@@ -4399,95 +4645,44 @@ impl eframe::App for GeeqApp {
                         ui.with_layout(
                             egui::Layout::top_down_justified(egui::Align::LEFT),
                             |ui| {
-                                for (idx, file) in self.files.clone().into_iter().enumerate() {
-                                    let name = file
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    let name = if is_video_file(&file) { format!("🎬 {name}") } else { name };
-                                    let mut job = egui::text::LayoutJob::default();
-                                    if let Some(groups) = self.tag_lists.get(&file) {
-                                        for &g in groups {
-                                            job.append(
-                                                &format!("[{g}]"),
-                                                0.0,
-                                                egui::TextFormat {
-                                                    font_id: font_id.clone(),
-                                                    color: tag_color(g),
-                                                    ..Default::default()
-                                                },
-                                            );
-                                        }
-                                        job.append(
-                                            " ",
-                                            0.0,
-                                            egui::TextFormat {
-                                                font_id: font_id.clone(),
-                                                color: text_color,
-                                                ..Default::default()
-                                            },
+                                if self.group_by == GroupBy::None {
+                                    for (idx, file) in self.files.clone().into_iter().enumerate() {
+                                        self.draw_file_row(
+                                            ui,
+                                            ctx,
+                                            idx,
+                                            file,
+                                            &font_id,
+                                            text_color,
+                                            list_mods,
+                                            list_sec_pressed,
+                                            list_interact_pos,
                                         );
                                     }
-                                    job.append(
-                                        &name,
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id: font_id.clone(),
-                                            color: text_color,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    let is_focused = self.selected_index == Some(idx);
-                                    let is_multi = self.multi_selected.contains(&file);
-                                    let highlight_row = is_multi || (is_focused && self.multi_selected.is_empty());
-                                    let resp = ui
-                                        .selectable_label(highlight_row, job)
-                                        .on_hover_text("Click: open · Ctrl/Shift+Click: multi-select · Quick right-click: group 0 (clipboard) · Hold/drag: groups 0-4, Delete | Move · Drag to folder")
-                                        .interact(egui::Sense::click_and_drag());
-                                    if is_multi {
-                                        let bar = egui::Rect::from_min_max(
-                                            resp.rect.min,
-                                            egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y),
-                                        );
-                                        ui.painter().rect_filled(bar, 1.0, Color32::from_rgb(95, 180, 245));
-                                        if is_focused {
-                                            ui.painter().rect_stroke(
-                                                resp.rect,
-                                                2.0,
-                                                egui::Stroke::new(1.0_f32, Color32::from_white_alpha(150)),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                        }
-                                    } else if is_focused && !self.multi_selected.is_empty() {
-                                        ui.painter().rect_stroke(
-                                            resp.rect,
-                                            2.0,
-                                            egui::Stroke::new(1.0_f32, Color32::from_white_alpha(120)),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    if resp.drag_started() {
-                                        egui::DragAndDrop::set_payload(ctx, DraggedFiles(self.drag_payload_for(&file)));
-                                    }
-                                    if resp.clicked() {
-                                        let ctrl = list_mods.command || list_mods.ctrl;
-                                        if list_mods.shift {
-                                            self.select_range_to(idx, ctrl);
-                                        } else if ctrl {
-                                            self.toggle_multi_select(idx, true);
-                                        } else {
-                                            self.clear_multi_selection();
-                                            self.selection_anchor = Some(idx);
-                                            self.select_index(idx);
-                                        }
-                                    }
-                                    if resp.hovered() && list_sec_pressed {
-                                        if let Some(pos) = list_interact_pos {
-                                            self.open_file_radial(ctx, pos, file.clone(), true);
-                                        }
-                                    }
-                                    if is_focused && std::mem::take(&mut self.list_scroll_pending) {
-                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                } else {
+                                    let groups = group_ranges(&self.file_groups);
+                                    let files = self.files.clone();
+                                    let dir_key = self.current_dir.clone();
+                                    for (label, start, end) in groups {
+                                        let count = end - start;
+                                        egui::CollapsingHeader::new(format!("{label} ({count})"))
+                                            .id_salt(("file_group", &dir_key, &label))
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                for idx in start..end {
+                                                    self.draw_file_row(
+                                                        ui,
+                                                        ctx,
+                                                        idx,
+                                                        files[idx].clone(),
+                                                        &font_id,
+                                                        text_color,
+                                                        list_mods,
+                                                        list_sec_pressed,
+                                                        list_interact_pos,
+                                                    );
+                                                }
+                                            });
                                     }
                                 }
                             },
@@ -7910,6 +8105,72 @@ mod multiselect_tests {
         assert!(f2.exists() && !dest.join("img_02.jpg").exists());
         assert_eq!(app.tags[3], vec![f0.clone(), f2.clone()]);
         assert_eq!(app.selected_files_ordered(), vec![f0, f2]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_folders_toggle_is_independent_of_hidden_files() {
+        let dir = std::env::temp_dir().join(format!("geeq-hid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".secret_dir")).unwrap();
+        fs::create_dir_all(dir.join("visible_dir")).unwrap();
+        fs::write(dir.join(".hidden.jpg"), b"h").unwrap();
+        fs::write(dir.join("visible.jpg"), b"v").unwrap();
+
+        let mut app = GeeqApp::new(Some(dir.clone()), false, "geeq");
+        app.show_images = true;
+        app.show_hidden_folders = false;
+        app.show_hidden = false;
+        app.rescan_dir();
+        assert_eq!(app.subdirs, vec![dir.join("visible_dir")]);
+        assert_eq!(app.files, vec![dir.join("visible.jpg")]);
+
+        // Turning on hidden folders shows .secret_dir without exposing .hidden.jpg.
+        app.show_hidden_folders = true;
+        app.rescan_dir();
+        assert_eq!(app.subdirs, vec![dir.join(".secret_dir"), dir.join("visible_dir")]);
+        assert_eq!(app.files, vec![dir.join("visible.jpg")]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_by_cycles_and_builds_contiguous_ranges() {
+        assert_eq!(GroupBy::None.next(), GroupBy::Year);
+        assert_eq!(GroupBy::Year.next(), GroupBy::Month);
+        assert_eq!(GroupBy::Month.next(), GroupBy::None);
+
+        let labels = vec![
+            "2026".to_string(),
+            "2026".to_string(),
+            "2025".to_string(),
+            "2024".to_string(),
+            "2024".to_string(),
+        ];
+        assert_eq!(
+            group_ranges(&labels),
+            vec![
+                ("2026".to_string(), 0, 2),
+                ("2025".to_string(), 2, 3),
+                ("2024".to_string(), 3, 5),
+            ]
+        );
+
+        let (dir, mut app) = test_app("grp", 3);
+        app.group_by = GroupBy::Year;
+        app.rescan_dir();
+        assert_eq!(app.file_groups.len(), 3);
+        assert_eq!(app.file_groups[0].len(), 4);
+
+        app.group_by = GroupBy::Month;
+        app.rescan_dir();
+        assert_eq!(app.file_groups.len(), 3);
+        assert!(app.file_groups[0].contains('-'));
+
+        app.group_by = GroupBy::None;
+        app.rescan_dir();
+        assert!(app.file_groups.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
